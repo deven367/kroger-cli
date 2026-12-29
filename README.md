@@ -145,9 +145,9 @@ kroger plan --offline milk chips       # offline plan using cached catalog + SQL
 ## Development
 
 ```bash
-uv sync --dev
-uv run pytest
-uv run ruff check .
+make sync    # uv sync --dev
+make check   # ruff check . && pytest
+make help    # list all Makefile targets (offers, clip-dry, clip, rewards, plan, ...)
 ```
 
 ## Screenshots
