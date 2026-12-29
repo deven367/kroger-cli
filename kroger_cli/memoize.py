@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover
     fcntl = None
 
 DEFAULT_TTL_SECONDS = 3600
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # Older entries predate account verification and fetch timestamps.
 MISSING = object()
 
 
@@ -69,18 +69,25 @@ class JsonCache:
         payload = json.dumps({"version": CACHE_VERSION, "entries": live}, separators=(",", ":"))
         cfg.write_private_file(self.path, payload)
 
-    def get(self, key: tuple) -> Any:
+    def lookup(self, key: tuple) -> tuple[Any, float | None]:
+        """``(data, fetched_at)`` for a live entry, else ``(MISSING, None)``; ``fetched_at`` is when it was stored."""
         entry = self._load().get(self._key(key))
         if not isinstance(entry, dict) or entry.get("expire", 0) <= self.clock():
-            return MISSING
-        return entry.get("data")
+            return MISSING, None
+        fetched = entry.get("fetched")
+        return entry.get("data"), fetched if isinstance(fetched, (int, float)) else None
 
-    def set(self, key: tuple, value: Any, ttl: float = DEFAULT_TTL_SECONDS) -> None:
+    def get(self, key: tuple) -> Any:
+        return self.lookup(key)[0]
+
+    def set(self, key: tuple, value: Any, ttl: float = DEFAULT_TTL_SECONDS) -> float:
         json.dumps(value)  # fail loudly before touching the file if not serialisable
         with self._locked():
             entries = self._load()
-            entries[self._key(key)] = {"expire": self.clock() + ttl, "data": value}
+            now = self.clock()
+            entries[self._key(key)] = {"expire": now + ttl, "fetched": now, "data": value}
             self._write(entries)
+        return now
 
     def delete(self, key: tuple) -> bool:
         """Drop one entry; return whether it existed."""
@@ -118,21 +125,26 @@ def memoized(func=None, *, ttl: float = DEFAULT_TTL_SECONDS):
 
     The owning object must provide ``cache`` (a :class:`JsonCache`),
     ``cache_key()`` returning ``(domain, account_key)``, and ``no_cache``.
-    With ``no_cache`` set the cache is neither read nor written.
+    With ``no_cache`` set the cache is neither read nor written. When the
+    value was produced (now, or when a cache hit was stored) is recorded in
+    ``self.fetched_at[func_name]`` so callers never re-timestamp cached data.
+    The key is re-read after a live call because signing in can bind the account.
     """
 
     def decorator(f):
         @functools.wraps(f)
         def wrapper(self, *args):
-            if getattr(self, "no_cache", False):
-                return f(self, *args)
-            key = (*self.cache_key(), f.__name__, *args)
-            hit = self.cache.get(key)
-            if hit is not MISSING:
-                return hit
+            stamps = vars(self).setdefault("fetched_at", {})
+            if not getattr(self, "no_cache", False):
+                hit, fetched = self.cache.lookup((*self.cache_key(), f.__name__, *args))
+                if hit is not MISSING:
+                    stamps[f.__name__] = fetched
+                    return hit
             value = f(self, *args)
-            if value is not None:
-                self.cache.set(key, value, ttl)
+            if value is not None and not getattr(self, "no_cache", False):
+                stamps[f.__name__] = self.cache.set((*self.cache_key(), f.__name__, *args), value, ttl)
+            else:
+                stamps[f.__name__] = time.time()
             return value
 
         return wrapper

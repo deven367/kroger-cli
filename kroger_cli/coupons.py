@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from kroger_cli.diet import DietConfig, DietVerdict, classify_item, normalize
 from kroger_cli.errors import ConfigError
+from kroger_cli.helper import first_value as _first
 
 OfferType = Literal["fuel_points", "free_item", "weekly_digital_deal", "best_customer", "cash_back", "digital_coupon"]
 OFFER_TYPES = ("fuel_points", "free_item", "weekly_digital_deal", "best_customer", "cash_back", "digital_coupon")
@@ -91,7 +92,8 @@ class CouponCatalog:
                    clip_endpoints=list(data.get("clip_endpoints") or []))
 
     def merge(self, other: CouponCatalog) -> CouponCatalog:
-        """Union by coupon id; clipped state is sticky, counts keep the first known value."""
+        """Union by coupon id; clipped state is sticky, dietary evidence (categories/departments) is unioned,
+        counts keep the first known value."""
         by_id = {c.coupon_id: c for c in self.coupons}
         for coupon in other.coupons:
             existing = by_id.get(coupon.coupon_id)
@@ -106,6 +108,9 @@ class CouponCatalog:
                     setattr(existing, name, getattr(coupon, name))
             if existing.savings_cents is None:
                 existing.savings_cents = coupon.savings_cents
+            for name in ("categories", "departments"):
+                values = getattr(existing, name)
+                values.extend(v for v in getattr(coupon, name) if v not in values)
         return CouponCatalog(
             coupons=list(by_id.values()),
             clipped_count=self.clipped_count if self.clipped_count is not None else other.clipped_count,
@@ -185,14 +190,6 @@ def savings_snippet(text: str) -> str:
     if match:
         return match.group(0)
     return "FREE" if is_free_text(text) else ""
-
-
-def _first(item: Mapping, keys: Iterable[str]) -> Any:
-    for key in keys:
-        value = item.get(key)
-        if value not in (None, "", [], {}):
-            return value
-    return None
 
 
 def _text(value: Any) -> str:
@@ -450,8 +447,7 @@ class PlannedCoupon:
                 "diet": self.verdict.status, "diet_reason": self.verdict.reason}
 
 
-BUCKETS = ("selected", "already_clipped_items", "skipped_diet", "skipped_review", "skipped_cap", "skipped_limit",
-           "skipped_cashback")
+SKIP_BUCKETS = ("skipped_diet", "skipped_review", "skipped_cap", "skipped_limit", "skipped_cashback")
 
 
 @dataclass
@@ -472,24 +468,19 @@ class SelectionPlan:
     missing_ids: list[str] = field(default_factory=list)
 
     def counts(self) -> dict[str, int]:
-        return {
-            "selected": len(self.selected),
-            "already_clipped": self.already_clipped,
-            "skipped_diet": len(self.skipped_diet),
-            "skipped_review": len(self.skipped_review),
-            "skipped_cap": len(self.skipped_cap),
-            "skipped_limit": len(self.skipped_limit),
-            "skipped_cashback": len(self.skipped_cashback),
-            "missing_ids": len(self.missing_ids),
-        }
+        return {"selected": len(self.selected), "already_clipped": self.already_clipped,
+                **{name: len(getattr(self, name)) for name in SKIP_BUCKETS}, "missing_ids": len(self.missing_ids)}
 
     def skipped_samples(self, n: int = 5) -> dict[str, list[dict]]:
-        out = {}
-        for name in ("skipped_diet", "skipped_review", "skipped_cap", "skipped_limit", "skipped_cashback"):
-            items = getattr(self, name)
-            if items:
-                out[name] = [p.summary() for p in items[:n]]
-        return out
+        return {name: [p.summary() for p in getattr(self, name)[:n]] for name in SKIP_BUCKETS if getattr(self, name)}
+
+
+def clip_capacity(catalog: CouponCatalog, cap: int | None = None) -> tuple[int, int, int]:
+    """``(already_clipped, effective_cap, remaining_slots)``; ``cap`` can only lower Kroger's (or the default) cap."""
+    already = max(catalog.clipped_count or 0, sum(1 for c in catalog.coupons if c.is_clipped))
+    base_cap = catalog.clip_cap if catalog.clip_cap and catalog.clip_cap > 0 else DEFAULT_CLIP_CAP
+    effective_cap = min(cap, base_cap) if cap is not None and cap > 0 else base_cap
+    return already, effective_cap, max(0, effective_cap - already)
 
 
 def select_coupons(catalog: CouponCatalog, *, diet_config: DietConfig, include_review: bool = False,
@@ -514,11 +505,7 @@ def select_coupons(catalog: CouponCatalog, *, diet_config: DietConfig, include_r
         known = {c.coupon_id for c in catalog.coupons}
         missing = [i for i in wanted if i not in known]
 
-    visible_clipped = sum(1 for c in catalog.coupons if c.is_clipped)
-    already = max(catalog.clipped_count or 0, visible_clipped)
-    base_cap = catalog.clip_cap if catalog.clip_cap and catalog.clip_cap > 0 else DEFAULT_CLIP_CAP
-    effective_cap = min(cap, base_cap) if cap is not None and cap > 0 else base_cap  # --cap only lowers
-    remaining = max(0, effective_cap - already)
+    already, effective_cap, remaining = clip_capacity(catalog, cap)
     plan = SelectionPlan(diet_profile=diet_config.profile, include_review=include_review,
                          include_cashback=include_cashback, already_clipped=already, effective_cap=effective_cap,
                          remaining_slots=remaining, missing_ids=missing)

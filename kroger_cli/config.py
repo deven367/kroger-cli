@@ -59,16 +59,36 @@ def diet_config_file() -> Path:
     return config_dir() / "diet.toml"
 
 
-def browser_profile_dir() -> Path:
-    return data_dir() / "browser-profile"
+def session_dir(domain: str = DEFAULT_DOMAIN) -> Path:
+    """Per-store browser session (profile, storage state, verified identity): stores never share cookies."""
+    return data_dir() / "sessions" / domain
 
 
-def storage_state_file() -> Path:
-    return data_dir() / "storage_state.json"
+def browser_profile_dir(domain: str = DEFAULT_DOMAIN) -> Path:
+    return session_dir(domain) / "browser-profile"
+
+
+def storage_state_file(domain: str = DEFAULT_DOMAIN) -> Path:
+    return session_dir(domain) / "storage_state.json"
+
+
+def identity_file(domain: str = DEFAULT_DOMAIN) -> Path:
+    """Account key the saved session was last verified as (no email or other personal data)."""
+    return session_dir(domain) / "identity.json"
+
+
+def legacy_session_paths() -> tuple[Path, Path]:
+    """Pre-per-store locations, removed by ``kroger logout``."""
+    return data_dir() / "storage_state.json", data_dir() / "browser-profile"
 
 
 def cache_file() -> Path:
     return cache_dir() / "cache.json"
+
+
+def db_file() -> Path:
+    """Local SQLite history (points snapshots, receipts, clipped coupons, surveys)."""
+    return data_dir() / "kroger.db"
 
 
 # ------------------------------------------------------------------ private files
@@ -138,7 +158,8 @@ class Settings:
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path is not None else config_file()
         self.parser = configparser.RawConfigParser()
-        self._apply_defaults()
+        self.parser.read_dict({"main": {"username": "", "password": "", "domain": DEFAULT_DOMAIN},
+                               "profile": {"first_name": ""}})
         self.exists = self.path.exists()
         if self.exists:
             try:
@@ -146,19 +167,7 @@ class Settings:
                     self.parser.read_file(f)
             except (OSError, configparser.Error) as exc:
                 raise ConfigError(f"Could not read {self.path}: {exc}") from exc
-            self._apply_defaults()
         self._domain_override: str | None = None
-
-    def _apply_defaults(self) -> None:
-        for section, values in (
-            ("main", {"username": "", "password": "", "domain": DEFAULT_DOMAIN}),
-            ("profile", {"first_name": ""}),
-        ):
-            if not self.parser.has_section(section):
-                self.parser.add_section(section)
-            for key, value in values.items():
-                if not self.parser.has_option(section, key):
-                    self.parser.set(section, key, value)
 
     # -- domain ------------------------------------------------------------------
 
@@ -212,8 +221,8 @@ class Settings:
         write_private_file(self.path, buf.getvalue())
         self.exists = True
 
-    def profile(self) -> dict[str, str]:
-        return dict(self.parser.items("profile"))
+    def profile(self, section: str = "profile") -> dict[str, str]:
+        return dict(self.parser.items(section))
 
 
 def has_display() -> bool:

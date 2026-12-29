@@ -4,16 +4,18 @@ Rules are plain keyword heuristics over the coupon text, evaluated in a fixed
 order (first match wins):
 
 1. user ``deny`` words/phrases, then user ``allow`` words/phrases (``diet.toml``, whole-word match);
-2. explicit plant-based qualifiers ("vegan", "Beyond Meat", ...) allow; generic vegetarian/meatless
+2. plant-based *components* ("vegan mayo", "vegetable broth") are set aside first so they cannot
+   mask the main ingredient ("Chicken with Vegan Mayo" is meat); explicit plant-based qualifiers
+   ("vegan", "Beyond Meat", "plant-based chicken", ...) then allow; generic vegetarian/meatless
    qualifiers ("vegetarian", "MorningStar", "Quorn") allow only for ``vegetarian``; for
    ``lacto-vegetarian`` they still run the egg checks and need "egg-free"/"eggless" to be allowed;
 3. meat-based broth, meat/seafood departments, meat keywords and meat-only brands;
 4. hidden animal ingredients (anchovy sauces, gelatin, lard);
-5. vegetable broth, then savoury dishes that look like desserts ("pot pie");
+5. savoury dishes that look like desserts ("pot pie");
 6. profile-specific egg/dairy/dessert rules (egg dishes/eggs named in the title are denied before
    desserts are allowed);
 7. dishes that often hide meat, broth, lard or egg -> ``review``;
-8. dairy (allowed), then everything else (allowed).
+8. dairy (allowed), then a set-aside plant-based component, then everything else (allowed).
 
 ``review`` items are skipped unless ``include_review`` is set, so uncertain
 coupons are never clipped by accident.
@@ -121,6 +123,11 @@ MEAT_BROTH = re.compile(
     r" (broth|stock|bouillon|base|consomme)s?(?![a-z])"
 )
 VEG_BROTH = re.compile(r"(?<![a-z])(vegetable|veggie|mushroom) (broth|stock|bouillon|base)s?(?![a-z])")
+# A plant-based qualifier attached to a condiment/component describes only that component.
+PLANT_COMPONENT = re.compile(
+    r"(?<![a-z])(?:vegan|plant based|plantbased) (?:mayo|mayonnaise|aioli|butter|cheese|cream cheese|sour cream|"
+    r"cream|creamer|milk|yogurt|dressing|sauce|gravy|spread|ranch|broth|stock|bouillon)s?(?![a-z])"
+)
 GENERIC_BROTH = _terms("broth", "bouillon")
 
 MEAT_DEPARTMENTS = _terms("meat", "meats", "seafood", "poultry", "fish", "deli meat", "butcher")
@@ -215,6 +222,15 @@ def classify_item(title: str, description: str = "", brand: str = "", categories
     if hit:
         return DietVerdict("allow", f"matches your allow list ({hit})", f"user-allow:{hit}")
 
+    components: list[str] = []
+
+    def set_aside(match: re.Match) -> str:
+        components.append(match.group(0).strip())
+        return " "
+
+    text = VEG_BROTH.sub(set_aside, PLANT_COMPONENT.sub(set_aside, text))
+    full = f"{text}{dept}"
+
     hit = VEGAN_QUALIFIERS.find(full)
     if hit:
         return DietVerdict("allow", f"explicitly plant-based ({hit})", f"plant-based:{hit}")
@@ -252,9 +268,6 @@ def classify_item(title: str, description: str = "", brand: str = "", categories
         if hit:
             return DietVerdict("deny", f"{label} ({hit})", f"{rule}:{hit}")
 
-    match = VEG_BROTH.search(full)
-    if match:
-        return DietVerdict("allow", f"vegetable broth ({match.group(0)})", f"veg-broth:{match.group(0)}")
     hit = SAVOURY_PASTRY.find(full)
     if hit:
         return DietVerdict("review", f"savoury pastry that often contains meat ({hit})", f"review:{hit}")
@@ -267,7 +280,7 @@ def classify_item(title: str, description: str = "", brand: str = "", categories
         if profile == "lacto-vegetarian" and not EGG_FREE.find(full):
             # Savoury egg products named in the title beat dessert words ("Egg & Cheese Croissant",
             # "Quiche Pastry Bites"); "made with real eggs" in a cake's description does not.
-            verdict = _egg_deny(normalize(f"{title} {brand}"))
+            verdict = _egg_deny(PLANT_COMPONENT.sub(" ", normalize(f"{title} {brand}")))
             if verdict:
                 return verdict
         hit = DESSERTS.find(full)
@@ -289,6 +302,8 @@ def classify_item(title: str, description: str = "", brand: str = "", categories
         hit = DAIRY.find(full)
         if hit:
             return DietVerdict("allow", f"dairy ({hit})", f"dairy:{hit}")
+    if components:
+        return DietVerdict("allow", f"plant-based component ({components[0]})", f"plant-component:{components[0]}")
     return DietVerdict("allow", "no animal-derived ingredients detected", None)
 
 

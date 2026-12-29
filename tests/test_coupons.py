@@ -317,3 +317,17 @@ def test_load_shopping_list_and_parse_ids(tmp_path):
         load_shopping_list(tmp_path / "missing.txt")
     assert parse_ids(" a, b,,c ") == ["a", "b", "c"]
     assert parse_ids(None) is None
+
+
+def test_duplicate_ids_keep_dietary_evidence():
+    payload = {"coupons": [
+        {"id": "1", "title": "Party Tray", "departments": ["Bakery"]},
+        {"id": "1", "title": "Party Tray", "departments": [{"name": "Meat"}], "categories": ["Deli"]},
+    ]}
+    coupon = parse_coupons_payload(payload).coupons[0]
+    assert coupon.departments == ["Bakery", "Meat"] and coupon.categories == ["Deli"]
+    merged = CouponCatalog([Coupon("2", "Tray", departments=["Bakery"])]).merge(
+        CouponCatalog([Coupon("2", "Tray", departments=["Seafood"])]))
+    assert merged.coupons[0].departments == ["Bakery", "Seafood"]
+    plan = select_coupons(CouponCatalog([coupon]), diet_config=DietConfig())
+    assert [p.coupon.coupon_id for p in plan.skipped_diet] == ["1"]

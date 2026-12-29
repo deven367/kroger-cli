@@ -1,80 +1,28 @@
-import json
+import datetime
+import html
+import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from urllib.parse import urlencode
 
 CENT = Decimal('0.01')
 
-stores = {
-    1: {
-        'label': 'Kroger',
-        'domain': 'kroger.com'
-    },
-    2: {
-        'label': 'Ralphs',
-        'domain': 'ralphs.com'
-    },
-    3: {
-        'label': 'Baker’s',
-        'domain': 'bakersplus.com'
-    },
-    4: {
-        'label': 'City Market',
-        'domain': 'citymarket.com'
-    },
-    5: {
-        'label': 'Dillons',
-        'domain': 'dillons.com'
-    },
-    6: {
-        'label': 'Food 4 Less',
-        'domain': 'food4less.com'
-    },
-    7: {
-        'label': 'Fred Meyer',
-        'domain': 'fredmeyer.com'
-    },
-    8: {
-        'label': 'Fry’s',
-        'domain': 'frysfood.com'
-    },
-    9: {
-        'label': 'Smith’s Food and Drug',
-        'domain': 'smithsfoodanddrug.com'
-    },
-    10: {
-        'label': 'King Soopers',
-        'domain': 'kingsoopers.com'
-    },
-    11: {
-        'label': 'Mariano’s Fresh Market',
-        'domain': 'marianos.com'
-    },
-    12: {
-        'label': 'QFC (Quality Food Centers)',
-        'domain': 'qfc.com'
-    },
-    13: {
-        'label': 'Metro Market',
-        'domain': 'metromarket.net'
-    },
-    14: {
-        'label': 'Pick ’n Save',
-        'domain': 'picknsave.com'
-    }
-}
+STORES = (
+    ('Kroger', 'kroger.com'), ('Ralphs', 'ralphs.com'), ('Baker’s', 'bakersplus.com'),
+    ('City Market', 'citymarket.com'), ('Dillons', 'dillons.com'), ('Food 4 Less', 'food4less.com'),
+    ('Fred Meyer', 'fredmeyer.com'), ('Fry’s', 'frysfood.com'), ('Smith’s Food and Drug', 'smithsfoodanddrug.com'),
+    ('King Soopers', 'kingsoopers.com'), ('Mariano’s Fresh Market', 'marianos.com'),
+    ('QFC (Quality Food Centers)', 'qfc.com'), ('Metro Market', 'metromarket.net'), ('Pick ’n Save', 'picknsave.com'),
+)
+stores = {i: {'label': label, 'domain': domain} for i, (label, domain) in enumerate(STORES, 1)}
 
-survey_mandatory_fields = ['first_name', 'last_name', 'email_address', 'loyalty_card_number', 'mobile_phone',
-                           'address_line1', 'city', 'state', 'zip', 'age']
-survey_field_labels = {'first_name': 'First Name', 'last_name': 'Last Name', 'email_address': 'Email Address',
-                       'loyalty_card_number': 'Loyalty Card Number', 'mobile_phone': 'Mobile Phone',
-                       'address_line1': 'Address Line 1', 'city': 'City', 'state': 'State (2 letters abbreviation)',
-                       'zip': 'Zip Code', 'age': 'Age'}
 
-survey_states_mapping = {'AL': 1, 'AK': 2, 'AZ': 3, 'AR': 4, 'CA': 5, 'CO': 6, 'CT': 7, 'DE': 8, 'DC': 9, 'FL': 10,
-                         'GA': 11, 'HI': 12, 'ID': 13, 'IL': 14, 'IN': 15, 'IA': 16, 'KS': 17, 'KY': 18, 'LA': 19,
-                         'ME': 20, 'MD': 21, 'MA': 22, 'MI': 23, 'MN': 24, 'MS': 25, 'MO': 26, 'MT': 27, 'NE': 28,
-                         'NV': 29, 'NH': 30, 'NJ': 31, 'NM': 32, 'NY': 33, 'NC': 34, 'ND': 35, 'OH': 36, 'OK': 37,
-                         'OR': 38, 'PA': 39, 'PR': 40, 'RI': 41, 'SC': 42, 'SD': 43, 'TN': 44, 'TX': 45, 'UT': 46,
-                         'VT': 47, 'VA': 48, 'WA': 49, 'WV': 50, 'WI': 51, 'WY': 52}
+def first_value(item, keys):
+    """First value under ``keys`` that is not ``None``/empty (shared payload-field lookup)."""
+    for key in keys:
+        value = item.get(key)
+        if value not in (None, '', [], {}):
+            return value
+    return None
 
 
 def _to_decimal(value):
@@ -153,137 +101,98 @@ _PROFILE_FIELDS = {
 }
 
 
-def map_account_info(config, account_info):
+def map_account_info(config, account_info, section="profile"):
+    """Replace the profile fields with ``account_info``'s: fields it lacks are removed, never kept stale."""
+    if not config.has_section(section):
+        config.add_section(section)
     for field, path in _PROFILE_FIELDS.items():
         value = account_info
         for part in path:
             value = value.get(part) if isinstance(value, dict) else None
         if value:
-            config['profile'][field] = str(value)
+            config[section][field] = str(value)
+        else:
+            config.remove_option(section, field)
     return config
 
 
-def get_survey_injection_js(config):
-    profile = config['profile']
+SURVEY_BASE_URL = 'https://www.krogerstoresfeedback.com/Index.aspx'
+_ENTRY_ID_RE = re.compile(r'Entry\s*ID\s*:?\s*([A-Za-z0-9]+(?:\s*-\s*[A-Za-z0-9]+)+)', re.I)
+_DATE_RE = re.compile(r'\bDate\s*:?\s*(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?!\d)', re.I)
+_TIME_RE = re.compile(r'\bTime\s*:?\s*(\d{1,2}):(\d{2})(?::\d{2})?\s*([AaPp])\.?\s*[Mm]\b\.?', re.I)
+# "Delivery Date: ...", "Pickup Time: ..." and similar timestamps are not the purchase time.
+_OTHER_LABEL_RE = re.compile(r'\b(?:deliver\w*|pick\s*-?\s*up|order\w*|ship\w*|due|expir\w*|print\w*|estimated|'
+                             r'scheduled|arriv\w*|return\w*)\s*$', re.I)
+RECEIPT_WINDOW = 400  # characters around the Entry ID that belong to the same receipt block
 
-    def js_str(field):
-        # json.dumps yields a safely quoted JS string literal (no injection via quotes).
-        return json.dumps(profile.get(field, '') or '')
 
-    loyalty_card_number = js_str('loyalty_card_number')
-    first_name = js_str('first_name')
-    last_name = js_str('last_name')
-    address_line1 = js_str('address_line1')
-    address_line2 = js_str('address_line2')
-    city = js_str('city')
-    zip = js_str('zip')
-    mobile_phone = js_str('mobile_phone')
-    email_address = js_str('email_address')
-    state_value = json.dumps(str(survey_states_mapping.get(str(profile.get('state', '')).upper(), '')))
-    age = int(profile.get('age', 0) or 0)
+def _receipt_field(name, matches, entry, key):
+    """The single value of one receipt field; prefer matches near the Entry ID, reject ambiguity."""
+    if not matches:
+        return None
+    near = [m for m in matches if entry is not None and abs(m.start() - entry.start()) <= RECEIPT_WINDOW]
+    for pool in (matches, near):
+        values = {key(m) for m in pool}
+        if len(values) == 1:
+            return pool[0]
+    raise ValueError(f'ambiguous receipt {name}: ' + ', '.join(sorted({m.group(0) for m in matches})))
 
-    js = f"""
-        () => {{
-            items = document.getElementsByClassName('simpleInput');
-            if (items.length == 2) {{
-                items[1].checked = true;
-            }}
-            if (items.length != 0) {{
-                for (let i=0; i < items.length; i++) {{
-                    item = items[i]
-                    item.style.display = "";
-                    if (item.value == 4 || item.value == 9) {{
-                        item.checked = true;
-                    }}
-                }}
-            }}
-            if (items.length == 11) {{
-                items[2].checked = true;
-            }}
-            age = document.getElementById('R002004');
-            if (age) {{
-                age.value = {age};
-            }}
-            gender = document.getElementById('R002003');
-            if (gender) {{
-                gender.value = 9;
-            }}
-            adults1 = document.getElementById('R002017');
-            if (adults1) {{
-                adults1.value = 9;
-            }}
-            adults2 = document.getElementById('R002018');
-            if (adults2) {{
-                adults2.value = 9;
-            }}
-            education = document.getElementById('R002005');
-            if (education) {{
-                education.value = 99;
-            }}
-            income = document.getElementById('R002006');
-            if (income) {{
-                income.value = 99;
-            }}
-            employee = document.getElementById('R003002.2');
-            if (employee) {{
-                employee.checked = true;
-            }}
-            sweepstake = document.getElementById('R003003.1');
-            if (sweepstake) {{
-                sweepstake.checked = true;
-            }}
-            card = document.getElementById('R003005.1');
-            if (card) {{
-                card.checked = true;
-            }}
-            card_number = document.getElementById('R003006');
-            if (card_number) {{
-                card_number.value = {loyalty_card_number};
-            }}
 
-            first_name = document.getElementById('S003014');
-            if (first_name) {{
-                first_name.value = {first_name};
-            }}
-            last_name = document.getElementById('S003015');
-            if (last_name) {{
-                last_name.value = {last_name};
-            }}
-            address_line1 = document.getElementById('S003016');
-            if (address_line1) {{
-                address_line1.value = {address_line1};
-            }}
-            address_line2 = document.getElementById('S003017');
-            if (address_line2) {{
-                address_line2.value = {address_line2};
-            }}
-            city = document.getElementById('S003018');
-            if (city) {{
-                city.value = {city};
-            }}
-            zip = document.getElementById('S003020');
-            if (zip) {{
-                zip.value = {zip};
-            }}
-            mobile_phone = document.getElementById('S003021');
-            if (mobile_phone) {{
-                mobile_phone.value = {mobile_phone};
-            }}
-            email_address = document.getElementById('S003022');
-            if (email_address) {{
-                email_address.value = {email_address};
-            }}
-            email_address2 = document.getElementById('S003023');
-            if (email_address2) {{
-                email_address2.value = {email_address};
-            }}
-            state = document.getElementById('S003019');
-            if (state) {{
-                state.value = {state_value};
-            }}
+def parse_receipt_feedback_info(content):
+    """Parse the survey Entry ID, date and time printed on one receipt page.
 
-            return '';
-        }}
+    Accepts HTML or text. Times may use 1- or 2-digit hours (``9:05am``,
+    ``09:05 AM``, ``12:30pm``) and dates 2- or 4-digit years. Labelled
+    timestamps such as ``Delivery Date``/``Pickup Time`` (and a time printed
+    right after such a date) are ignored; if several different dates, times or
+    Entry IDs remain, the one block nearest the Entry ID must be unambiguous.
+    Returns ``{entry_id, receipt_date (YYYY-MM-DD), receipt_time (HH:MM AM), survey_url}``
+    where ``survey_url`` is the pre-filled krogerstoresfeedback.com link.
+    Raises :class:`ValueError` when something is missing, malformed or ambiguous.
     """
+    text = html.unescape(re.sub(r'<[^>]+>', ' ', content or ''))
+    text = ' '.join(text.split())
+    entries = list(_ENTRY_ID_RE.finditer(text))
+    if len({re.sub(r'\s', '', m.group(1)).upper() for m in entries}) > 1:
+        raise ValueError('ambiguous receipt Entry ID: more than one receipt on the page')
+    entry = entries[0] if entries else None
 
-    return js
+    def labelled(m):
+        return bool(_OTHER_LABEL_RE.search(text[max(0, m.start() - 30):m.start()]))
+
+    all_dates = list(_DATE_RE.finditer(text))
+    skip_after = [m.end() for m in all_dates if labelled(m)]
+    dates = [m for m in all_dates if not labelled(m)]
+    times = [m for m in _TIME_RE.finditer(text)
+             if not labelled(m) and not any(0 <= m.start() - end <= 40 for end in skip_after)]
+    date = _receipt_field('date', dates, entry, lambda m: (int(m[1]), int(m[2]), int(m[3]) % 100))
+    time = _receipt_field('time', times, entry, lambda m: (int(m[1]), int(m[2]), m[3].upper()))
+    missing = [name for name, m in (('Entry ID', entry), ('Date', date), ('Time', time)) if not m]
+    if missing:
+        raise ValueError('receipt is missing ' + ', '.join(missing))
+
+    parts = [p.strip() for p in entry.group(1).split('-')]
+    if len(parts) != 6:
+        raise ValueError(f'unexpected Entry ID format: {entry.group(1)}')
+    month, day, year = int(date.group(1)), int(date.group(2)), date.group(3)
+    try:
+        visit = datetime.date(int(year) + (2000 if len(year) == 2 else 0), month, day)
+    except ValueError as exc:
+        raise ValueError(f'invalid receipt date: {date.group(0)}') from exc
+    hour, minute, meridian = int(time.group(1)), int(time.group(2)), time.group(3).upper() + 'M'
+    if not (1 <= hour <= 12 and 0 <= minute <= 59):
+        raise ValueError(f'invalid receipt time: {time.group(0)}')
+
+    params = {f'CN{i}': part for i, part in enumerate(parts, 1)}
+    params.update({
+        'Index_VisitDateDatePicker': visit.strftime('%m/%d/%Y'),
+        'InputHour': f'{hour:02d}',
+        'InputMeridian': meridian,
+        'InputMinute': f'{minute:02d}',
+    })
+    return {
+        'entry_id': '-'.join(parts),
+        'receipt_date': visit.isoformat(),
+        'receipt_time': f'{hour:02d}:{minute:02d} {meridian}',
+        'survey_url': f'{SURVEY_BASE_URL}?{urlencode(params)}',
+    }
