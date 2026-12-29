@@ -1,19 +1,44 @@
-import pytest
+import io
+import json
+import os
+import urllib.request
+from urllib.parse import parse_qsl, urlsplit
 
-ENV_VARS = (
-    "KROGER_EMAIL", "KROGER_PASSWORD", "KROGER_DOMAIN", "KROGER_BROWSER", "KROGER_NO_SANDBOX",
-    "KROGER_USER_AGENT", "KROGER_DIET_FILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-    "KROGER_CLIENT_ID", "KROGER_CLIENT_SECRET", "KROGER_LOCATION_ID", "KROGER_API_BASE", "KROGER_API_ALLOW_CUSTOM_BASE",
-)
+import pytest
 
 
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path, monkeypatch):
-    """Point every app directory at a temp dir and scrub credential env vars."""
-    for var in ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
-    dirs = {name: tmp_path / name for name in ("config", "data", "cache")}
-    monkeypatch.setenv("KROGER_CONFIG_DIR", str(dirs["config"]))
-    monkeypatch.setenv("KROGER_DATA_DIR", str(dirs["data"]))
-    monkeypatch.setenv("KROGER_CACHE_DIR", str(dirs["cache"]))
-    return dirs
+    for var in list(os.environ):
+        if var.startswith("KROGER_"):
+            monkeypatch.delenv(var)
+    monkeypatch.setenv("KROGER_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: pytest.fail("Unexpected API call"))
+
+
+@pytest.fixture
+def kroger(monkeypatch):
+    """Record real urllib requests and return configurable responses in memory."""
+    calls = []
+    responses = {
+        "token": {"access_token": "tok-abc123", "expires_in": 1800},
+        "locations": {"data": [{"locationId": "01400943", "chain": "KROGER", "name": "Kroger Test",
+                                "address": {"city": "Anytown", "state": "OH", "zipCode": "45000"}}]},
+        "products": {"data": []},
+    }
+
+    def respond(request, timeout):
+        url = urlsplit(request.full_url)
+        query = dict(parse_qsl(url.query))
+        calls.append((request, url.path, query))
+        body = responses[url.path.rsplit("/", 1)[-1]]
+        if isinstance(body, Exception):
+            raise body
+        if callable(body):
+            body = body(query["filter.term"])
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", respond)
+    monkeypatch.setenv("KROGER_CLIENT_ID", "app-id")
+    monkeypatch.setenv("KROGER_CLIENT_SECRET", "s3cret-XYZ")
+    return calls, responses
