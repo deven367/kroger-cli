@@ -1,189 +1,238 @@
-import configparser
-import os
-import click
+"""Business logic behind the ``kroger`` commands and the interactive menu.
+
+Every ``option_*`` method returns a JSON-serialisable dict (``{"ok": True, ...}``)
+and renders human-readable output only when ``json_output`` is off. Failures
+raise :class:`~kroger_cli.errors.KrogerError` subclasses.
+"""
+
+from __future__ import annotations
+
+import sys
 import time
+
+import click
+from rich import box
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from rich import box
-from kroger_cli.api import KrogerAPI
+
 from kroger_cli import helper
+from kroger_cli.api import KrogerAPI
+from kroger_cli.config import Settings
+from kroger_cli.errors import KrogerAPIError, KrogerError
 
 
 class KrogerCLI:
-    def __init__(self, config_file='config.ini'):
-        self.config_file = config_file
-        self.config = configparser.ConfigParser()
-        self.username = None
-        self.password = None
-        self.console = Console()
-        self.api = KrogerAPI(self)
-        if not os.path.exists(self.config_file):
-            self._init_config_file()
-        self.config.read(self.config_file)
-        self.init()
-
-    def init(self):
-        self.prompt_store_selection()
-
-        if self.username is None and self.config['main']['username'] != '':
-            self.username = self.config['main']['username']
-            self.password = self.config['main']['password']
+    def __init__(self, *, json_output: bool = False, no_cache: bool = False, domain: str | None = None,
+                 headless: bool = True, interactive: bool | None = None, settings: Settings | None = None):
+        self.settings = settings if settings is not None else Settings()
+        if domain:
+            self.settings.set_domain(domain, persist=False)
         else:
-            self.prompt_credentials()
+            self.settings.domain  # noqa: B018 - validate the stored domain early
+        self.json_output = json_output
+        if interactive is None:
+            interactive = not json_output and sys.stdin.isatty()
+        self.interactive = interactive
+        # With --json, stdout is reserved for the JSON document.
+        self.console = Console(stderr=json_output)
+        self.api = KrogerAPI(self, headless=headless, no_cache=no_cache)
 
-    def prompt_store_selection(self):
-        if self.config['main']['username'] != '':
-            return
+    # ------------------------------------------------------------- accessors
 
-        for store_key in helper.stores:
-            store = helper.stores[store_key]
-            self.console.print('[bold]' + str(store_key) + '[/bold] - ' + store['label'] + ' (' + store['domain'] + ')')
+    @property
+    def config(self):
+        return self.settings.parser
 
-        selected_store = click.prompt('Please select preferred store', type=int, default=1)
-        if selected_store in helper.stores:
-            self.config['main']['domain'] = helper.stores[selected_store]['domain']
-            self._write_config_file()
-        else:
-            self.console.print('[bold red]Incorrect entry, please try again.[/bold red]')
-            self.prompt_store_selection()
+    @property
+    def domain(self) -> str:
+        return self.settings.domain
 
+    def credentials(self):
+        return self.settings.credentials()
+
+    def show(self, *renderables) -> None:
+        """Human output (suppressed in JSON mode)."""
+        if not self.json_output:
+            self.console.print(*renderables)
+
+    # ----------------------------------------------------------- interactive
+
+    def prompt_store_selection(self) -> None:
+        for store_key, store in helper.stores.items():
+            self.console.print(f"[bold]{store_key}[/bold] - {store['label']} ({store['domain']})")
+        while True:
+            selected = click.prompt("Please select preferred store", type=int, default=1)
+            if selected in helper.stores:
+                self.settings.set_domain(helper.stores[selected]["domain"])
+                self.settings.save()
+                break
+            self.console.print("[bold red]Incorrect entry, please try again.[/bold red]")
         self.console.rule()
 
-    def prompt_credentials(self):
-        self.console.print('In order to continue, please enter your username (email) and password for kroger.com '
-                           '(also works with Ralphs, Dillons, Smith’s and other Kroger’s Chains)')
-        username = click.prompt('Username (email)')
-        password = click.prompt('Password')
-        self._set_credentials(username, password)
+    def prompt_credentials(self) -> None:
+        self.console.print("Enter your email and password for the store website (only needed when the saved "
+                           "browser session from `kroger login` has expired).")
+        email = click.prompt("Username (email)")
+        password = click.prompt("Password", hide_input=True)
+        self.settings.set_credentials(email, password)
+        self.settings.save()
 
-    def prompt_options(self):
-        if self.config['profile']['first_name'] != '':
-            self.console.print(Panel('[bold]Welcome Back, ' + self.config['profile']['first_name'] + '! :smiley:\n'
-                                     '[dark_blue]Kroger[/dark_blue] CLI[/bold]', box=box.ASCII))
+    def prompt_options(self) -> None:
+        if not self.settings.exists:
+            self.prompt_store_selection()
+
+        first_name = self.config.get("profile", "first_name", fallback="")
+        if first_name:
+            self.console.print(Panel(f"[bold]Welcome Back, {first_name}! :smiley:\n"
+                                     "[dark_blue]Kroger[/dark_blue] CLI[/bold]", box=box.ASCII))
         else:
-            self.console.print(Panel('[bold]Welcome to [dark_blue]Kroger[/dark_blue] CLI[/bold] (unofficial command '
-                                     'line interface)', box=box.ASCII))
+            self.console.print(Panel("[bold]Welcome to [dark_blue]Kroger[/dark_blue] CLI[/bold] (unofficial "
+                                     "command line interface)", box=box.ASCII))
 
+        actions = {
+            1: ("Display account info", self.option_account_info),
+            2: ("Clip all digital coupons", self.option_clip_coupons),
+            3: ("Purchases Summary", self.option_purchases_summary),
+            4: ("Points Balance", self.option_points_balance),
+            5: ("Complete Kroger’s Survey (to earn 50 points)", self.option_survey),
+            6: ("Sign in via browser window (saves the session)", self.option_login),
+            8: ("Re-Enter username/password", self.prompt_credentials),
+        }
         while True:
-            self.console.print('[bold]1[/bold] - Display account info')
-            self.console.print('[bold]2[/bold] - Clip all digital coupons')
-            self.console.print('[bold]3[/bold] - Purchases Summary')
-            self.console.print('[bold]4[/bold] - Points Balance')
-            self.console.print('[bold]5[/bold] - Complete Kroger’s Survey (to earn 50 points)')
-            self.console.print('[bold]8[/bold] - Re-Enter username/password')
-            self.console.print('[bold]9[/bold] - Exit')
-            option = click.prompt('Please select from one of the options', type=int)
+            for key, (label, _) in actions.items():
+                self.console.print(f"[bold]{key}[/bold] - {label}")
+            self.console.print("[bold]9[/bold] - Exit")
+            option = click.prompt("Please select from one of the options", type=int)
             self.console.rule()
-
-            if option == 1:
-                self.option_account_info()
-            elif option == 2:
-                self.option_clip_coupons()
-            elif option == 3:
-                self.option_purchases_summary()
-            elif option == 4:
-                self.option_points_balance()
-            elif option == 5:
-                self.option_survey()
-            elif option == 8:
-                self.prompt_credentials()
-            elif option == 9:
+            if option == 9:
                 return
-
+            if option in actions:
+                try:
+                    actions[option][1]()
+                except KrogerError as exc:
+                    self.console.print(f"[bold red]{exc}[/bold red]")
             self.console.rule()
-            time.sleep(2)
+            time.sleep(1)
 
-    def _write_config_file(self):
-        with open(self.config_file, 'w') as f:
-            self.config.write(f)
+    # ------------------------------------------------------------------ auth
 
-    def _init_config_file(self):
-        self.config.add_section('main')
-        self.config['main']['username'] = ''
-        self.config['main']['password'] = ''
-        self.config['main']['domain'] = 'kroger.com'
-        self.config.add_section('profile')
-        self.config['profile']['first_name'] = ''
-        self._write_config_file()
+    def option_login(self) -> dict:
+        result = self.api.login()
+        self.show(f"[bold]Signed in. Session saved to {result['storage_state']}[/bold]")
+        return result
 
-    def _set_credentials(self, username, password):
-        self.username = username
-        self.password = password
-        self.config['main']['username'] = self.username
-        self.config['main']['password'] = self.password
-        self._write_config_file()
+    def option_import_state(self, path) -> dict:
+        result = self.api.import_storage_state(path)
+        self.show(f"[bold]Imported {result['cookies']} cookies for {result['domain']}.[/bold]")
+        return result
 
-    def _get_details_for_survey(self):
-        if self.config['profile']['first_name'] == '':
-            self.console.print('[bold]We need to retrieve the account info in order to fill out the survey form. '
-                               'Please wait..[/bold]')
+    def option_session_status(self) -> dict:
+        status = self.api.session_status()
+        if status["has_session"]:
+            self.show(f"Saved session for [bold]{status['domain']}[/bold]: {status['live_cookies']} live cookies"
+                      + (f" (earliest expiry {status['earliest_expiry']})" if status["earliest_expiry"] else ""))
+        else:
+            self.show(f"No saved session for [bold]{status['domain']}[/bold]. Run `kroger login`.")
+        self.show("Email/password fallback: " + ("configured" if status["credentials_available"] else "not configured"))
+        return status
+
+    def option_logout(self) -> dict:
+        result = self.api.logout()
+        self.show("[bold]Signed out; saved session and browser profile removed.[/bold]")
+        return result
+
+    # ------------------------------------------------------------ operations
+
+    def _missing_survey_fields(self):
+        profile = self.config["profile"]
+        return [f for f in helper.survey_mandatory_fields if not profile.get(f, "")]
+
+    def _get_details_for_survey(self) -> None:
+        if not self.config.get("profile", "first_name", fallback=""):
+            self.console.print("[bold]Retrieving the account info needed for the survey form. Please wait..[/bold]")
             self.option_account_info()
 
-        greetings = False
-        for field in helper.survey_mandatory_fields:
-            if field not in self.config['profile'] or self.config['profile'][field] == '':
-                if not greetings:
-                    self.console.print('[bold]We need some extra information in order to fill out the feedback form.[/bold]')
-                    greetings = True
-                if field == 'age':
-                    inp = click.prompt(helper.survey_field_labels[field], type=int)
-                else:
-                    inp = click.prompt(helper.survey_field_labels[field])
-                self.config['profile'][field] = str(inp)
-                self._write_config_file()
+        missing = self._missing_survey_fields()
+        if not missing:
+            return
+        if not self.interactive:
+            raise KrogerError("The survey needs these profile fields in config.ini [profile]: "
+                              + ", ".join(missing) + " (or run `kroger survey` interactively).")
+        self.console.print("[bold]We need some extra information in order to fill out the feedback form.[/bold]")
+        for field in missing:
+            value = click.prompt(helper.survey_field_labels[field], type=int if field == "age" else str)
+            self.config["profile"][field] = str(value)
+        self.settings.save()
 
-    def option_survey(self):
+    def option_survey(self) -> dict:
         self._get_details_for_survey()
+        if not self.api.complete_survey():
+            raise KrogerAPIError("Couldn't complete the feedback form.")
+        self.show("[bold]The feedback form has been completed successfully![/bold]")
+        return {"ok": True, "survey_completed": True}
 
-        result = self.api.complete_survey()
-        if result == True:
-            self.console.print('[bold]The feedback form has been completed successfully![/bold]')
-        else:
-            self.console.print('[bold red]Couldn\'t complete the feedback form :([/bold red]')
-
-    def option_account_info(self):
+    def option_account_info(self) -> dict:
         info = self.api.get_account_info()
-        if info is None:
-            self.console.print('[bold red]Couldn\'t retrieve the account info.[/bold red]')
-        else:
-            self.config = helper.map_account_info(self.config, info)
-            self._write_config_file()
-            self.console.print(self.config.items(section='profile'))
+        if not info:
+            raise KrogerAPIError("Couldn't retrieve the account info.")
+        helper.map_account_info(self.config, info)
+        self.settings.save()
+        profile = self.settings.profile()
+        self.show(list(profile.items()))
+        return {"ok": True, "profile": profile}
 
-    def option_points_balance(self):
+    def option_points_balance(self) -> dict:
         balance = self.api.get_points_balance()
-        if balance is None:
-            self.console.print('[bold red]Couldn\'t retrieve the points balance.[/bold red]')
-        elif len(balance) == 1:
-            link = 'https://www.' + self.config['main']['domain'] + '/account/dashboard'
-            self.console.print('[bold red]Couldn\'t retrieve the points balance. Please visit for more info: '
-                               '[link=' + link + ']' + link + '[/link][/bold red]')
-        else:
-            for i in range(1, len(balance)):
-                item = balance[i]
-                self.console.print(item['programDisplayInfo']['loyaltyProgramName'] + ': '
-                                   '[bold]' + item['programBalance']['balanceDescription'] + '[/bold]')
+        programs = []
+        for item in balance or []:
+            if not isinstance(item, dict):
+                continue
+            display = item.get("programDisplayInfo") or {}
+            prog = item.get("programBalance") or {}
+            name = display.get("loyaltyProgramName")
+            if name is None and not prog:
+                continue
+            programs.append({
+                "name": name or "Unknown program",
+                "balance": prog.get("balance"),
+                "description": prog.get("balanceDescription") or str(prog.get("balance", "")),
+            })
+        if not programs:
+            raise KrogerAPIError("Couldn't retrieve the points balance. See "
+                                 f"https://www.{self.domain}/account/dashboard")
+        for p in programs:
+            self.show(f"{p['name']}: [bold]{p['description']}[/bold]")
+        return {"ok": True, "programs": programs}
 
-    def option_clip_coupons(self):
-        self.api.clip_coupons()
+    def option_clip_coupons(self) -> dict:
+        result = self.api.clip_coupons()
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise KrogerAPIError("Couldn't clip the coupons.")
+        self.show(f"[bold]Clicked {result.get('clipped', 0)} coupon buttons on your account! :thumbs_up:[/bold]")
+        return result
 
-    def option_purchases_summary(self):
+    def option_purchases_summary(self) -> dict:
         purchases = self.api.get_purchases_summary()
-        if purchases is None:
-            self.console.print('[bold red]Couldn\'t retrieve the purchases.[/bold red]')
-        else:
-            data = helper.process_purchases_summary(purchases)
-            if data is not None:
-                total = data['total']
-                table = Table(title='Purchases Summary (' + data['first_purchase']['transactionTime'][:10] + ' to ' + data['last_purchase']['transactionTime'][:10] + ')')
-                table.add_column('Year')
-                table.add_column('Store Visits')
-                table.add_column('Dollars Spent')
-                table.add_column('Dollars Saved')
+        data = helper.process_purchases_summary(purchases) if purchases is not None else None
+        if data is None:
+            raise KrogerAPIError("Couldn't retrieve the purchases (or there are none).")
+        first = data["first_purchase"]["transactionTime"][:10]
+        last = data["last_purchase"]["transactionTime"][:10]
+        total = data["total"]
 
-                for key, year in data['years'].items():
-                    table.add_row(str(key), str(year['store_visits']), str(f'${year["total"]:.2f}'), str(f'${year["total_savings"]:.2f}'))
-                table.add_row('Total', str(total['store_visits']), str(f'${total["total"]:.2f}'), str(f'${total["total_savings"]:.2f}'))
+        table = Table(title=f"Purchases Summary ({first} to {last})")
+        for column in ("Year", "Store Visits", "Dollars Spent", "Dollars Saved"):
+            table.add_column(column)
+        for year, agg in data["years"].items():
+            table.add_row(str(year), str(agg["store_visits"]), f"${agg['total']:.2f}", f"${agg['total_savings']:.2f}")
+        table.add_row("Total", str(total["store_visits"]), f"${total['total']:.2f}", f"${total['total_savings']:.2f}")
+        self.show(table)
 
-                self.console.print(table)
+        return {
+            "ok": True,
+            "first_purchase_date": first,
+            "last_purchase_date": last,
+            "years": {str(k): v for k, v in data["years"].items()},
+            "total": total,
+        }

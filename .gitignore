@@ -4,7 +4,11 @@ venv
 build
 dist
 .user-data
+.edge-profile
 *.pyc
 *.spec
 *.pkl
 config.ini
+.pytest_cache
+.ruff_cache
+
