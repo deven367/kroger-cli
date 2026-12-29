@@ -342,7 +342,10 @@ def load_diet_config(path: str | os.PathLike | None = None, *, profile: str | No
     (when not ``None``) override the file.
     """
     explicit = path is not None or bool(os.environ.get("KROGER_DIET_FILE"))
-    file = Path(path).expanduser() if path is not None else cfg.diet_config_file()
+    try:
+        file = Path(path).expanduser() if path is not None else cfg.diet_config_file()
+    except RuntimeError as exc:
+        raise ConfigError(f"Invalid diet file path: {exc}") from exc
     data: dict = {}
     source = None
     if file.is_file():

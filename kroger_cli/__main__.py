@@ -12,6 +12,21 @@ from kroger_cli.diet import PROFILES
 from kroger_cli.errors import KrogerError, sanitize
 
 
+def _secrets(ctx=None):
+    extra = ctx.obj.secrets() if ctx and ctx.obj else ()
+    return (*extra, os.environ.get("KROGER_CLIENT_SECRET"))
+
+
+def _sanitize_json(value, secrets):
+    if isinstance(value, str):
+        return sanitize(value, secrets)
+    if isinstance(value, list):
+        return [_sanitize_json(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v, secrets) for k, v in value.items()}
+    return value
+
+
 def _fail(message, json_output, code=1, secrets=()):
     message = sanitize(message, (*secrets, os.environ.get("KROGER_CLIENT_SECRET")))
     if json_output:
@@ -29,24 +44,25 @@ class KrogerGroup(click.Group):
         try:
             return super().make_context(info_name, args, parent=parent, **extra)
         except click.UsageError as exc:
-            if json_output:
-                _fail(exc.format_message(), True, 2)
-            raise
+            if not json_output and exc.ctx is not None:
+                click.echo(sanitize(exc.ctx.get_usage(), _secrets()), err=True)
+            _fail(exc.format_message(), json_output, 2)
 
     def invoke(self, ctx):
         json_output = ctx.params["json_output"]
         try:
             result = super().invoke(ctx)
         except click.UsageError as exc:
-            if json_output:
-                _fail(exc.format_message(), True, 2)
-            raise
+            secrets = _secrets(ctx)
+            if not json_output and exc.ctx is not None:
+                click.echo(sanitize(exc.ctx.get_usage(), secrets), err=True)
+            _fail(exc.format_message(), json_output, 2, secrets=secrets)
         except (KrogerError, OSError, UnicodeError) as exc:
-            _fail(exc, json_output, secrets=ctx.obj.secrets() if ctx.obj else ())
+            _fail(exc, json_output, secrets=_secrets(ctx))
         except KeyboardInterrupt:
             _fail("Interrupted", json_output, 130)
         if json_output:
-            click.echo(json.dumps(result))
+            click.echo(json.dumps(_sanitize_json(result, _secrets(ctx))))
 
 
 @click.group(cls=KrogerGroup, invoke_without_command=True, context_settings={"help_option_names": ["-h", "--help"]})

@@ -143,3 +143,29 @@ def test_invalid_config_does_not_echo_credentials():
     assert result.exit_code == 1 and "private-value" not in result.stdout
     assert "Could not read" in json.loads(result.stdout)["error"]
     assert success("plan", "milk", "--no-prices")["items"][0]["in_store_price"] is None
+
+
+def test_secrets_redacted_in_usage_errors_and_json_output(monkeypatch):
+    monkeypatch.setenv("KROGER_CLIENT_SECRET", "super-secret-val")
+    usage = invoke("price", "--diet", "super-secret-val", "milk")
+    assert usage.exit_code == 2 and "super-secret-val" not in (usage.stdout + usage.stderr)
+    data = success("plan", "super-secret-val", "--no-prices")
+    assert "super-secret-val" not in json.dumps(data) and "***" in data["items"][0]["item"]
+
+
+def test_plan_skips_not_in_store_sale_products(kroger, monkeypatch):
+    _, responses = kroger
+    monkeypatch.setenv("KROGER_LOCATION_ID", "01400943")
+    online_only = product("Online-Only Milk", 4.99, 1.99)
+    online_only["upc"] = "0099"
+    online_only["items"][0]["fulfillment"]["inStore"] = False
+    in_store = product("In-Store Milk", 3.49)
+    responses["products"]["data"] = [online_only, in_store]
+    data = success("plan", "milk")
+    assert data["items"][0]["in_store_price"]["upc"] == "0001"
+
+
+def test_unknown_tilde_diet_file_returns_json_error():
+    result = invoke("--json", "plan", "milk", "--no-prices", "--diet-file", "~no_such_kroger_user_xyz/diet.toml")
+    assert result.exit_code == 1 and json.loads(result.stdout)["ok"] is False
+

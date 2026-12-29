@@ -96,7 +96,8 @@ class KrogerCLI:
             if len(item) < 3:
                 return None
             products = self.public_api.search_products(item, location_id=location, limit=5)
-            candidates = (p for p in products if p.regular_cents is not None or p.promo_cents is not None
+            candidates = (p for p in products if p.in_store is not False
+                          if p.regular_cents is not None or p.promo_cents is not None
                           if _verdict(p, config).status in allowed)
             best = min(candidates, key=lambda p: (not p.on_sale, p.regular_cents is None), default=None)
             return best.price_summary() if best else None
