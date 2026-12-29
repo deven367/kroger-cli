@@ -250,7 +250,7 @@ def survey(ctx, mark_done, list_only):
               help="DashPass free-delivery subtotal threshold, in cents.")
 @click.option("--prices/--no-prices", default=False, show_default=True,
               help="Look up local shelf prices via the Public API (needs KROGER_CLIENT_ID/SECRET and a default "
-                   "store; ignored with --offline). Items on sale route in_store.")
+                   "store; works with --offline to skip browser coupons). Items on sale route in_store.")
 @click.pass_context
 def plan(ctx, items, **options):
     """Plan a shopping list: in-store Kroger with coupons vs a DoorDash credit order.

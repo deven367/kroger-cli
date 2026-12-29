@@ -531,10 +531,16 @@ class KrogerCLI:
         ok = {"allow", "review"} if include_review else {"allow"}
 
         def lookup(item: str) -> dict | None:
-            if len(item) < 3:
+            query = " ".join(item.split())
+            if len(query) < 3:
+                return None
+            try:
+                found = self.public_api.search_products(query, location_id=location, limit=5)
+            except KrogerAPIError as exc:
+                self.status(f"[yellow]Warning: price lookup failed for {query!r}: {exc}[/yellow]")
                 return None
             products: list[Product] = [
-                p for p in self.public_api.search_products(item, location_id=location, limit=5)
+                p for p in found
                 if p.regular_cents is not None or p.promo_cents is not None
                 if classify_item(p.description, "", p.brand, p.categories, config=diet_config).status in ok]
             best = min(products, key=lambda p: not p.on_sale, default=None)  # stable: relevance order otherwise
@@ -578,7 +584,6 @@ class KrogerCLI:
         if not wanted:
             raise KrogerError("No items to plan; pass them as arguments or with --list FILE.")
         diet_config = self._diet_config(diet, diet_file, include_review)
-        prices = prices and not offline
         lookup = None
         if prices:  # fail fast on a missing store or bad credentials, before any browser work
             location = self._location(None)

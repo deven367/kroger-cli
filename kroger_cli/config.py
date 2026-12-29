@@ -229,13 +229,13 @@ class Settings:
         cfg_secret = self.parser.get("api", "client_secret", fallback="") or None
         env_id = os.environ.get("KROGER_CLIENT_ID") or None
         env_secret = os.environ.get("KROGER_CLIENT_SECRET") or None
-        if env_secret:
-            secret = env_secret
-        elif env_id:
-            secret = cfg_secret if env_id == cfg_id else None
-        else:
-            secret = cfg_secret
-        return env_id or cfg_id, secret
+        if env_id or env_secret:
+            if env_id and env_secret:
+                return env_id, env_secret
+            if env_id:
+                return env_id, cfg_secret if env_id == cfg_id else None
+            return None, env_secret
+        return cfg_id, cfg_secret
 
     # -- store location ----------------------------------------------------------
 

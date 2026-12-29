@@ -176,5 +176,10 @@ def test_plan_prices_routes_sale_items_in_store(kroger, monkeypatch):
     assert [q.get("filter.term") for _, p, q, *_ in kroger.calls if p.endswith("products")] == ["milk", "bananas"]
 
     kroger.calls.clear()
-    offline = json.loads(invoke("--json", "plan", "milk", "--prices", "--offline").stdout)
-    assert offline["items"][0]["in_store_price"] is None and kroger.calls == []
+    offline_with_prices = json.loads(invoke("--json", "plan", "milk", "--prices", "--offline").stdout)
+    assert offline_with_prices["items"][0]["in_store_price"]["promo_cents"] == 249
+    assert offline_with_prices["items"][0]["route"] == "in_store"
+
+    kroger.calls.clear()
+    offline_only = json.loads(invoke("--json", "plan", "milk", "--offline").stdout)
+    assert offline_only["items"][0]["in_store_price"] is None and kroger.calls == []
