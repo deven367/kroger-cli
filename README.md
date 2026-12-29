@@ -1,5 +1,6 @@
 # Kroger CLI
 
+[![CI](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/deven367/kroger-cli/blob/master/pyproject.toml)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
