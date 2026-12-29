@@ -6,7 +6,7 @@ Kroger CLI
 I got tired of manually applying the digital coupons while grocery shopping and decided to automate the process. While doing so I've added extra features, currently this python's cli can:
 
 * Display basic information from your account (name, address, rewards card number, etc)
-* [Complete the Kroger’s Survey on your behalf](images/Kroger-Survey.gif) (to earn 50 points and enter the sweepstake)
+* Hand you the pre-filled receipt survey link and track which receipts you have surveyed (`kroger survey`; you answer it yourself, Kroger awards the fuel points)
 * [Clip Digital Coupons](#coupons-and-dietary-filter) (best diet-compatible coupons first, verified, within the clip cap)
 * [Display Purchases Summary](#purchases-summary) (number of store visits and dollars spent)
 * [Retrieve Points Balance](#fuel-points-balance)
@@ -42,18 +42,28 @@ On a headless host (no `DISPLAY`/`WAYLAND_DISPLAY`), run `kroger login` on a mac
 `storage_state.json` over, and run `kroger login --import-state <path>`. Alternatively set `KROGER_EMAIL` and
 `KROGER_PASSWORD` for an email/password fallback (MFA or bot challenges can still block headless sign-in).
 
+Each store keeps its own session, and every online command first checks which account the browser is signed in
+to. If it is not the configured account (`KROGER_EMAIL` or the config username), or not the account this store's
+session was last verified as, the command stops without reading or changing anything; run `kroger logout` and
+sign in again. History, cache and profile data are kept per store and per account.
+If you used an earlier version with a shared browser profile, run `kroger login` once for each store.
+The new version ignores old cache entries because it cannot verify which account produced them.
+
 Files live in XDG directories (override with `KROGER_CONFIG_DIR`, `KROGER_DATA_DIR`, `KROGER_CACHE_DIR`):
 
 * `~/.config/kroger-cli/config.ini` (store domain, optional credentials, profile; mode `0600`)
-* `~/.local/share/kroger-cli/browser-profile/` and `storage_state.json` (session; `0700`/`0600`)
-* `~/.cache/kroger-cli/cache.json` (one-hour response cache; skip with `--no-cache`)
+* `~/.local/share/kroger-cli/sessions/<domain>/` with `browser-profile/`, `storage_state.json` and the verified
+  account hash `identity.json` (session; `0700`/`0600`)
+* `~/.cache/kroger-cli/cache.json` (response cache, plus the last known coupon catalog for `plan --offline`;
+  skip with `--no-cache`)
 
 CLI Commands
 ------------
 
 Run `kroger --help` for all commands, or run `kroger` without a command for the interactive menu. Global options:
 
-* `--json`: print one JSON document on stdout (progress goes to stderr); failures print `{"ok": false, "error": ...}`
+* `--json`: print one JSON document on stdout (progress goes to stderr); failures, including invalid options
+  (exit code 2), print `{"ok": false, "error": ...}`
 * `--domain ralphs.com`: choose the store (also `KROGER_DOMAIN`); unknown domains are rejected
 * `--no-cache`, `--headed` (alias `--disable-headless`)
 
@@ -118,9 +128,9 @@ Screenshots
 
 ![Fuel Points Balance](images/Fuel-Points-Balance.png)
 
-### Complete Kroger's Feedback Form
+### Receipt Survey Link
 
-[Watch](images/Kroger-Survey.gif)
+`kroger survey` reads the Entry ID, date and time from your latest receipt and prints the pre-filled survey link. Nothing is submitted on your behalf; run `kroger survey --mark-done <entry-id>` when you finish it, and `kroger survey --list` to see tracked surveys.
 
 Side Notes
 ----------

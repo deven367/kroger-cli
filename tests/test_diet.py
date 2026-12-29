@@ -307,3 +307,21 @@ def test_egg_beaters_denied_while_just_egg_allowed():
         just_egg = classify_item("JUST Egg Folded Plant-Based", config=config)
         assert just_egg.status == "allow", (profile, just_egg)
 
+
+
+@pytest.mark.parametrize("title, profile, expected", [
+    ("Chicken Sandwich with Vegan Mayo", "lacto-vegetarian", "deny"),
+    ("Tuna Salad made with Plant-Based Mayo", "vegan", "deny"),
+    ("Vegetable Broth with Egg Noodles", "lacto-vegetarian", "deny"),
+    ("Vegetable Broth with Egg Noodles", "vegan", "deny"),
+    ("Beef & Vegetable Broth Soup", "vegetarian", "deny"),
+    # Legitimate plant-based substitutes stay allowed.
+    ("Vegan Mayo", "lacto-vegetarian", "allow"),
+    ("Vegan Mayo", "vegan", "allow"),
+    ("Plant-Based Chicken Nuggets with Vegan Ranch", "vegan", "allow"),
+    ("Beyond Burger with Vegan Cheese", "vegan", "allow"),
+    ("Pacific Vegetable Broth", "vegan", "allow"),
+    ("Vegetable Broth Noodle Cups", "lacto-vegetarian", "allow"),
+])
+def test_plant_qualifiers_apply_only_to_their_component(title, profile, expected):
+    assert status(title, config=DietConfig(profile=profile)) == expected

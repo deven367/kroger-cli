@@ -107,6 +107,9 @@ class FakeContext:
     async def add_cookies(self, cookies):
         self.cookies.extend(cookies)
 
+    async def clear_cookies(self):
+        self.cookies.clear()
+
     async def storage_state(self):
         return {"cookies": [{"name": "sess", "value": "new", "domain": ".kroger.com", "path": "/",
                              "expires": -1}], "origins": []}

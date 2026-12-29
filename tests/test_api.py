@@ -115,7 +115,12 @@ def attach(api, page, context=None):
     async def fake_init(headless=None):
         api.page, api.context = page, context
 
+    async def fake_profile():  # the signed-in account matches the configured one unless a test says otherwise
+        email, _ = api.cli.credentials()
+        return {"userId": "u1", "emailAddress": email or "shopper@example.com"}
+
     api.init = fake_init
+    api._read_profile = fake_profile
     return context
 
 
@@ -137,6 +142,7 @@ def test_session_reuse_skips_password(monkeypatch):
     api = make_api()
     page = FakePage(redirect=lambda url: "https://www.kroger.com/account/update", html=PROFILE_HTML)
     context = attach(api, page)
+    context.cookies.append({"name": "previous-account"})
 
     async def flow():
         await api.init()
@@ -230,6 +236,7 @@ def test_with_session_always_cleans_up():
     page = FakePage(redirect=lambda url: "https://www.kroger.com/account/update", html=PROFILE_HTML)
     page.evaluate_result = "not json"
     context = attach(api, page)
+    del api._read_profile  # the real profile read fails: not JSON
     with pytest.raises(KrogerAPIError):
         asyncio.run(api._get_account_info())
     assert page.closed and context.closed
@@ -360,7 +367,7 @@ def test_capture_learns_replayable_clip_endpoint():
     assert request["url"] == CLIP_API and request["method"] == "POST"
 
     capture.on_request(FakeRequest("https://www.kroger.com/cl/api/coupons/A1/clip", "PUT"))
-    path_endpoint = api_mod.ClipEndpoint.from_request(capture.clip_requests[-1], "A1")
+    path_endpoint = api_mod.ClipEndpoint.locate(capture.clip_requests[-1], "A1", "kroger.com")
     assert path_endpoint.request_for("B/2")["url"] == "https://www.kroger.com/cl/api/coupons/B%2F2/clip"
 
 
@@ -413,17 +420,26 @@ def test_fetch_succeeded():
     assert not api_mod.fetch_succeeded(None)
 
 
-def test_payload_confirms_clip():
-    assert api_mod.payload_confirms_clip({"success": True}, "A1")
-    assert api_mod.payload_confirms_clip({"data": {"coupons": [{"id": "A1", "title": "x", "isClipped": True}]}}, "A1")
-    assert not api_mod.payload_confirms_clip({"coupons": [{"id": "A1", "title": "x", "isClipped": False}]}, "A1")
-    assert not api_mod.payload_confirms_clip({"message": "ok"}, "A1")
-    assert not api_mod.payload_confirms_clip(None, "A1")
+def test_payload_verdict():
+    verdict = api_mod.payload_verdict
+    assert verdict({"success": True}, "A1") == "confirmed"
+    assert verdict({"data": {"coupons": [{"id": "A1", "title": "x", "isClipped": True}]}}, "A1") == "confirmed"
+    assert verdict({"couponId": "A1", "status": "clipped"}, "A1") == "confirmed"
+    assert verdict({"coupons": [{"id": "A1", "title": "x", "isClipped": False}]}, "A1") == "failed"
+    assert verdict({"success": False}, "A1") == "failed"  # explicit rejection, even with HTTP 200
+    assert verdict({"couponId": "B2", "success": True}, "A1") == "failed"  # a different coupon
+    assert verdict({"success": True, "couponId": "A1", "isClipped": False}, "A1") == "failed"
+    assert verdict({"success": True, "coupon": {"id": "B2", "isClipped": True}}, "A1") == "failed"
+    assert verdict({"success": True, "data": {"offer": {"id": "A1", "clipped": False}}}, "A1") == "failed"
+    assert verdict({"coupons": [{"id": "B2", "title": "x", "isClipped": True}]}, "A1") == "failed"
+    assert verdict({"id": "request-7", "success": True}, "A1") == "confirmed"  # bare "id" is not a coupon id
+    assert verdict({"message": "ok"}, "A1") == verdict(None, "A1") == "unknown"
 
 
 def test_fetch_clip_js_reports_redirect_and_content_type():
     js = api_mod.FETCH_CLIP_JS
-    assert "redirected: resp.redirected" in js and "contentType" in js and "status: resp.status" in js
+    assert "redirect: 'manual'" in js and "opaqueredirect" in js  # redirects are never followed
+    assert "redirected," in js and "contentType" in js and "status: resp.status" in js
 
 
 def coupons_page(on_goto=None, evaluate_handler=None):
@@ -526,7 +542,8 @@ class CouponSite:
     """Simulated coupon page: clip buttons, network traffic and an optional replayable endpoint."""
 
     def __init__(self, page_ids, *, clipped=(), broken=(), http_status=200, fetch_status=200, lazy=(),
-                 fetch_redirected=False, fetch_content_type=JSON, fetch_data=None, fake_clip=(), listing=True):
+                 fetch_redirected=False, fetch_content_type=JSON, fetch_data=None, fake_clip=(), listing=True,
+                 click_data=None, click_body=None):
         self.present = set(page_ids)
         self.lazy = set(lazy)  # appear after scrolling
         self.clipped = set(clipped)
@@ -538,6 +555,8 @@ class CouponSite:
         self.fetch_data = fetch_data  # callable(ok) -> body; default {"success": ok}
         self.fake_clip = set(fake_clip)  # API says success but the coupon never gets clipped
         self.listing = listing  # emit a coupon listing payload on every navigation
+        self.click_data = click_data  # callable(id) -> clip response body for a DOM click (default {})
+        self.click_body = click_body  # callable(id) -> request body sent by a DOM click
         self.fetches = []
         self.clicks = []
         self.page = None
@@ -554,20 +573,21 @@ class CouponSite:
             if arg in self.clipped:
                 return {"status": "already"}
             self.clicks.append(arg)
-            if arg not in self.broken:
-                request = FakeRequest(CLIP_API, "POST", f'{{"couponId":"{arg}"}}',
-                                      {"content-type": "application/json"})
+            if arg not in self.broken or self.click_data:  # broken + click_data: answered, card unchanged
+                body = self.click_body(arg) if self.click_body else f'{{"couponId":"{arg}"}}'
+                request = FakeRequest(CLIP_API, "POST", body, {"content-type": "application/json"})
                 self.page.emit("request", request)
-                self.page.emit("response", FakeResponse(CLIP_API, {}, status=self.http_status, request=request))
-                if self.http_status < 400:
-                    self.clipped.add(arg)
+                data = self.click_data(arg) if self.click_data else {}
+                self.page.emit("response", FakeResponse(CLIP_API, data, status=self.http_status, request=request))
+            if arg not in self.broken and self.http_status < 400:
+                self.clipped.add(arg)
             return {"status": "clicked"}
         if script == api_mod.DOM_STATE_JS:
             return {"found": arg in self.present, "clipped": arg in self.clipped}
         if script == api_mod.FETCH_CLIP_JS:
             self.fetches.append(arg)
             ok = 200 <= self.fetch_status < 300
-            cid = arg["body"].split('"')[3]
+            cid = json.loads(arg["body"])["couponId"]
             real = ok and not self.fetch_redirected and "json" in self.fetch_content_type
             if real and cid not in self.fake_clip:
                 self.clipped.add(cid)
@@ -724,3 +744,282 @@ def test_analytics_beacon_is_ignored_while_clipping():
     result = api.clip_selected_coupons(plan_for(Coupon("A1", "One"), Coupon("B2", "Two")))
     assert result["clipped"] == 2
     assert [f["url"] for f in site.fetches] == [CLIP_API]  # replayed the real clip API, never the beacon
+
+
+# ------------------------------------------------------------------ survey link
+
+RECEIPT_HTML = ("<html>My Purchases <div>Entry ID: 1234-5678-9012-3456-7890-12 Date: 12/05/26 Time: 9:05am</div>"
+                "</html>")
+
+
+def survey_page(html, present=(".PurchaseCard-top-view-details-button",)):
+    return FakePage(redirect=lambda url: "https://www.kroger.com/mypurchases", html=html, present=present)
+
+
+def test_latest_survey_link_reads_receipt_without_submitting():
+    api = make_api()
+    page = survey_page(RECEIPT_HTML)
+    attach(api, page)
+    info = asyncio.run(api._get_latest_survey_link())
+    assert info["entry_id"] == "1234-5678-9012-3456-7890-12" and info["receipt_date"] == "2026-12-05"
+    assert "InputHour=09" in info["survey_url"] and "InputMeridian=AM" in info["survey_url"]
+    assert page.visited == ["https://www.kroger.com/signin?redirectUrl=/mypurchases"]  # never visits the survey
+    assert page.evaluations == [] and page.filled == {}  # no JS injection, no form filling
+    assert page.closed
+
+
+def test_latest_survey_link_errors_are_clean():
+    api = make_api()
+    attach(api, survey_page("<html>My Purchases, no receipt text</html>"))
+    with pytest.raises(KrogerAPIError, match="Entry ID"):
+        asyncio.run(api._get_latest_survey_link())
+    api = make_api()
+    attach(api, survey_page(RECEIPT_HTML, present=()))
+    with pytest.raises(KrogerAPIError, match="latest purchase"):
+        asyncio.run(api._get_latest_survey_link())
+
+
+def test_survey_automation_removed():
+    assert not hasattr(KrogerAPI, "complete_survey") and not hasattr(KrogerAPI, "_complete_survey")
+
+
+def test_cached_coupons_reads_cache_only(monkeypatch):
+    api = make_api()
+    monkeypatch.setattr(KrogerAPI, "_fetch_coupons", lambda self, flag: pytest.fail("must not open the browser"))
+    assert api.cached_coupons() is None
+    snapshot = CouponCatalog([Coupon("1", "Milk"), Coupon("2", "Granola", offer_type="cash_back")]).to_dict()
+    api.cache.set((*api.cache_key(), "last_coupon_catalog", True), {"fetched_at": 1000.0, "catalog": snapshot})
+    api.cache.set((*api.cache_key(), "last_coupon_catalog", False), {"fetched_at": 900.0, "catalog": {}})
+    # A Cash Back-inclusive snapshot also serves a plain request (the planner filters Cash Back itself).
+    catalog, fetched = api.cached_coupons(False)
+    assert [c.coupon_id for c in catalog.coupons] == ["1", "2"] and fetched == 1000.0
+    assert [c.coupon_id for c in api.cached_coupons(True)[0].coupons] == ["1", "2"]
+    api.no_cache = True
+    assert api.cached_coupons() is None
+
+
+# ------------------------------------------------------------- audit fixes
+
+
+def signed_in_page():
+    return FakePage(redirect=lambda url: "https://www.kroger.com/account/update", html=PROFILE_HTML)
+
+
+def run_session(api):
+    async def flow():
+        await api.init()
+        return await api.sign_in_routine()
+
+    return asyncio.run(flow())
+
+
+def as_account(api, email):
+    async def profile():
+        return {"userId": email, "emailAddress": email}
+
+    api._read_profile = profile
+
+
+def test_session_is_bound_to_verified_account_and_fails_closed_on_switch(monkeypatch):
+    monkeypatch.setenv("KROGER_EMAIL", "a@example.com")
+    api = make_api()
+    attach(api, signed_in_page())
+    as_account(api, "a@example.com")
+    assert run_session(api) is True
+    key_a = api.cache_key()
+    assert key_a == ("kroger.com", api_mod.account_key_for("a@example.com")) and api.bound_account() == key_a[1]
+
+    monkeypatch.setenv("KROGER_EMAIL", "b@example.com")  # switched account, same store, same browser profile
+    api = make_api()
+    attach(api, signed_in_page())
+    as_account(api, "a@example.com")
+    state_before = cfg.storage_state_file().read_text()
+    with pytest.raises(KrogerAuthError, match="different account"):
+        run_session(api)
+    assert api.cache_key()[1] != key_a[1] and api.bound_account() == key_a[1]  # binding untouched
+    assert cfg.storage_state_file().read_text() == state_before  # nothing exported for the wrong account
+
+
+def test_browser_only_identity_binds_then_import_and_logout_reset(monkeypatch, tmp_path):
+    api = make_api()
+    assert api.cache_key() == ("kroger.com", "default") and api.expected_account() is None
+    attach(api, signed_in_page())
+    as_account(api, "solo@example.com")
+    run_session(api)
+    assert api.cache_key()[1] == api_mod.account_key_for("solo@example.com")
+    assert "solo" not in cfg.identity_file().read_text()  # only a hash is stored
+    assert api.session_status()["identity_verified"] is True
+
+    as_account(api, "intruder@example.com")  # another account appears in the browser-only session
+    with pytest.raises(KrogerAuthError, match="different account"):
+        run_session(api)
+
+    src = tmp_path / "state.json"
+    src.write_text(json.dumps({"cookies": [{"name": "a", "value": "1", "domain": ".kroger.com", "path": "/"}]}))
+    assert api.import_storage_state(src)["identity_verified"] is False
+    assert api.bound_account() is None  # the imported session is verified again on first use
+    run_session(api)
+    assert api.bound_account() == api_mod.account_key_for("intruder@example.com")
+    api.logout()
+    assert api.bound_account() is None and not cfg.identity_file().exists()
+
+
+def test_profile_without_identity_fails_closed():
+    api = make_api()
+    attach(api, signed_in_page())
+
+    async def anonymous():
+        return {"userId": ""}
+
+    api._read_profile = anonymous
+    with pytest.raises(KrogerAuthError, match="could not be confirmed"):
+        run_session(api)
+
+
+def test_sessions_are_per_store(monkeypatch):
+    kroger, ralphs = make_api(), KrogerAPI(make_cli(domain="ralphs.com"))
+    assert kroger.browser_options["user_data_dir"] != ralphs.browser_options["user_data_dir"]
+    assert cfg.storage_state_file("kroger.com") != cfg.storage_state_file("ralphs.com")
+
+
+class PlaywrightLikeTimeout(Exception):
+    pass
+
+
+PlaywrightLikeTimeout.__module__ = "playwright._impl._errors"
+
+
+def test_credential_fill_timeout_never_echoes_the_password(monkeypatch):
+    monkeypatch.setenv("KROGER_EMAIL", "shopper@example.com")
+    monkeypatch.setenv("KROGER_PASSWORD", "S3cret!pw")
+
+    class SlowFormPage(FakePage):
+        async def fill(self, selector, value):
+            raise PlaywrightLikeTimeout(f'Timeout 30000ms exceeded.\nCall log:\n  - fill("{value}") on {selector}')
+
+    api = make_api()
+    attach(api, SlowFormPage(redirect=lambda url: "https://login.kroger.com/b2c", present={"#signInName"}))
+    with pytest.raises(KrogerAuthError) as info:
+        asyncio.run(api._get_account_info())
+    message = str(info.value)
+    assert "S3cret" not in message and "shopper@" not in message and "Call log" not in message
+    assert "#signInName" in message and "PlaywrightLikeTimeout" in message  # still diagnosable
+
+
+def test_browser_errors_are_sanitized(monkeypatch):
+    monkeypatch.setenv("KROGER_EMAIL", "shopper@example.com")
+    monkeypatch.setenv("KROGER_PASSWORD", "S3cret!pw")
+
+    class LeakyPage(FakePage):
+        async def goto(self, url, **kwargs):
+            raise PlaywrightLikeTimeout("net::ERR_TIMED_OUT for S3cret%21pw\nCall log:\n  - password S3cret!pw")
+
+    api = make_api()
+    attach(api, LeakyPage(redirect=lambda u: u))
+    with pytest.raises(KrogerAuthError) as info:
+        asyncio.run(api._get_points_balance())
+    assert str(info.value) == "Browser error during sign-in: net::ERR_TIMED_OUT for ***"
+
+
+def test_rejected_clip_with_unchanged_card_is_not_counted_or_learned():
+    site = CouponSite(["A1", "B2"], broken=["A1", "B2"], click_data=lambda cid: {"success": False})
+    api, _ = site_api(site)
+    result = api.clip_selected_coupons(plan_for(Coupon("A1", "One"), Coupon("B2", "Two")))
+    assert result["clipped"] == 0 and result["failed"] == 2 and not result["ok"]
+    assert result["failed_coupons"][0]["error"] == "clip rejected by Kroger (HTTP 200)"
+    assert site.fetches == [] and site.clicks == ["A1", "B2"]  # nothing learned, nothing replayed
+
+
+def test_clip_response_naming_another_coupon_is_rejected_but_matching_body_is_evidence():
+    site = CouponSite(["A1"], broken=["A1"], click_data=lambda cid: {"couponId": "ZZ", "isClipped": True})
+    api, _ = site_api(site)
+    assert api.clip_selected_coupons(plan_for(Coupon("A1", "One")))["failed"] == 1
+
+    site = CouponSite(["A1", "B2"], broken=["A1"], click_data=lambda cid: {"couponId": cid, "isClipped": True})
+    api, _ = site_api(site)
+    result = api.clip_selected_coupons(plan_for(Coupon("A1", "One"), Coupon("B2", "Two")))
+    assert result["clipped"] == 2 and [f["body"] for f in site.fetches] == ['{"couponId":"B2"}']
+
+
+def test_replay_only_rewrites_validated_id_fields():
+    def locate(url, body, cid="1"):
+        return api_mod.ClipEndpoint.locate({"url": url, "method": "POST", "headers": {}, "body": body}, cid,
+                                           "kroger.com")
+
+    endpoint = locate(CLIP_API, '{"couponId":"1","qty":1,"storeId":12,"items":[{"offerId":1,"count":1}]}')
+    assert json.loads(endpoint.request_for("2")["body"]) == {
+        "couponId": "2", "qty": 1, "storeId": 12, "items": [{"offerId": 2, "count": 1}]}  # int stays int
+    form = locate(CLIP_API, "coupon_id=1&qty=1&note=x")
+    assert form.request_for("2 3")["body"] == "coupon_id=2+3&qty=1&note=x"
+    query = locate("https://www.kroger.com/cl/api/clip?couponId=1&qty=1", None)
+    assert query.request_for("9")["url"] == "https://www.kroger.com/cl/api/clip?couponId=9&qty=1"
+    ids_list = locate(CLIP_API, '{"couponIds":["1"],"qty":1}')
+    assert ids_list.request_for("7")["body"] == '{"couponIds":["7"],"qty":1}'
+    nested = locate(CLIP_API, '{"couponId":"1","store":{"id":"1","number":1}}')
+    assert json.loads(nested.request_for("2")["body"]) == {"couponId": "2", "store": {"id": "1", "number": 1}}
+    assert locate(CLIP_API, '{"couponIds":["1","3"]}') is None
+    assert locate(CLIP_API, "couponId=1&couponId=3") is None
+    assert locate(CLIP_API + "?offerId=3", '{"couponId":"1"}') is None
+    store_url = "https://www.kroger.com/store/1/clip"
+    assert locate(store_url, '{"couponId":"1"}').request_for("2")["url"] == store_url
+    # Unrelated fields are preserved; ambiguous or untrusted templates are never learned.
+    assert json.loads(locate(CLIP_API, '{"couponId":"1","ref":"1"}').request_for("2")["body"])["ref"] == "1"
+    assert locate("https://www.kroger.com/c/1/clip/1", None) is None  # two path segments
+    assert locate(CLIP_API, "clip 1 please") is None  # unstructured body
+    assert locate(CLIP_API, '{"qty":1}') is None  # no id field at all
+    assert locate("http://www.kroger.com/cl/api/coupons/1/clip", None) is None  # not HTTPS
+    assert locate("https://kroger.com.evil.com/cl/api/coupons/1/clip", None) is None
+
+
+def test_ambiguous_clip_request_falls_back_to_dom_clicks():
+    site = CouponSite(["A1", "B2"], click_body=lambda cid: f"clip {cid} now")
+    api, _ = site_api(site)
+    result = api.clip_selected_coupons(plan_for(Coupon("A1", "One"), Coupon("B2", "Two")))
+    assert result["clipped"] == 2 and site.fetches == [] and site.clicks == ["A1", "B2"]
+
+
+def test_cash_back_offers_arriving_during_navigation_are_labelled():
+    def on_goto(page, url):
+        if url.endswith(api_mod.COUPONS_PATH) or "/signin" in url:
+            page.emit("response", FakeResponse(COUPON_API, {"coupons": [{"id": "c1", "title": "Save $1 on Milk"}]}))
+        if url.endswith(api_mod.CASHBACK_PATH):  # generic offers URL, answered before goto() returns
+            page.emit("response", FakeResponse("https://www.kroger.com/api/offers",
+                                               {"offers": [{"id": "o1", "title": "$2 back on Bread"}]}))
+
+    api = make_api()
+    attach(api, coupons_page(on_goto=on_goto))
+    catalog = asyncio.run(api._fetch_coupons(True))
+    types = {c.coupon_id: c.offer_type for c in catalog.coupons}
+    assert types["o1"] == "cash_back" and types["c1"] != "cash_back"
+
+
+def test_last_catalog_outlives_live_cache_with_original_fetch_time():
+    now = [1_000_000.0]
+    api = make_api()
+    api.cache.clock = lambda: now[0]
+
+    async def fake_fetch(include_cashback):
+        return CouponCatalog([Coupon("1", "Milk")])
+
+    api._fetch_coupons = fake_fetch
+    api.fetch_coupons()
+    fetched = api.cached_coupons()[1]
+    now[0] += 3600  # the 15-minute live snapshot has expired
+    assert api.cache.get((*api.cache_key(), "_coupon_snapshot", False)) is MISSING
+    catalog, still = api.cached_coupons()
+    assert [c.coupon_id for c in catalog.coupons] == ["1"] and still == fetched
+
+
+def test_survey_waits_for_all_receipt_fields():
+    class RenderingPage(FakePage):
+        frames = ["My Purchases <div>Entry ID: 1234-5678-9012-3456-7890-12</div>",
+                  "My Purchases <div>Entry ID: 1234-5678-9012-3456-7890-12 Date: 12/05/26</div>", RECEIPT_HTML]
+
+        async def content(self):
+            return self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+
+    api = make_api()
+    attach(api, RenderingPage(redirect=lambda url: "https://www.kroger.com/mypurchases",
+                              present=(".PurchaseCard-top-view-details-button",)))
+    info = asyncio.run(api._get_latest_survey_link())
+    assert info["receipt_time"] == "09:05 AM" and info["receipt_date"] == "2026-12-05"

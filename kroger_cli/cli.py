@@ -7,8 +7,10 @@ raise :class:`~kroger_cli.errors.KrogerError` subclasses.
 
 from __future__ import annotations
 
+import datetime
 import sys
 import time
+from pathlib import Path
 
 import click
 from rich import box
@@ -17,12 +19,14 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from kroger_cli import helper
-from kroger_cli.api import KrogerAPI
+from kroger_cli import helper, rewards
+from kroger_cli.api import COUPON_CACHE_TTL, KrogerAPI
 from kroger_cli.config import Settings
-from kroger_cli.coupons import PlannedCoupon, load_shopping_list, parse_ids, select_coupons
+from kroger_cli.coupons import Coupon, CouponCatalog, PlannedCoupon, load_shopping_list, parse_ids, select_coupons
 from kroger_cli.diet import DietConfig, load_diet_config
-from kroger_cli.errors import KrogerAPIError, KrogerError
+from kroger_cli.errors import KrogerAPIError, KrogerError, StoreError
+from kroger_cli.planner import plan_shopping_list
+from kroger_cli.store import KrogerStore
 
 
 class KrogerCLI:
@@ -40,6 +44,7 @@ class KrogerCLI:
         # With --json, stdout is reserved for the JSON document.
         self.console = Console(stderr=json_output)
         self.api = KrogerAPI(self, headless=headless, no_cache=no_cache)
+        self._store: KrogerStore | None = None
 
     # ------------------------------------------------------------- accessors
 
@@ -54,10 +59,33 @@ class KrogerCLI:
     def credentials(self):
         return self.settings.credentials()
 
-    def show(self, *renderables) -> None:
+    @property
+    def store(self) -> KrogerStore:
+        """Local SQLite history, opened on first use."""
+        if self._store is None:
+            self._store = KrogerStore()
+        return self._store
+
+    @property
+    def account_key(self) -> str:
+        """History scope: the configured or verified account (read after any sign-in, which may bind it)."""
+        return self.api.cache_key()[1]
+
+    @property
+    def profile_section(self) -> str:
+        return f"profile:{self.domain}:{self.account_key}"
+
+    def _persist(self, what: str, action) -> None:
+        """Best-effort history write: a database problem warns but never fails the command."""
+        try:
+            action(self.store)
+        except StoreError as exc:
+            self.console.print(f"[yellow]Warning: could not save {what} to the history database: {exc}[/yellow]")
+
+    def show(self, *renderables, **kwargs) -> None:
         """Human output (suppressed in JSON mode)."""
         if not self.json_output:
-            self.console.print(*renderables)
+            self.console.print(*renderables, **kwargs)
 
     # ----------------------------------------------------------- interactive
 
@@ -85,7 +113,7 @@ class KrogerCLI:
         if not self.settings.exists:
             self.prompt_store_selection()
 
-        first_name = self.config.get("profile", "first_name", fallback="")
+        first_name = self.config.get(self.profile_section, "first_name", fallback="")
         if first_name:
             self.console.print(Panel(f"[bold]Welcome Back, {first_name}! :smiley:\n"
                                      "[dark_blue]Kroger[/dark_blue] CLI[/bold]", box=box.ASCII))
@@ -98,8 +126,9 @@ class KrogerCLI:
             2: ("Clip recommended digital coupons (diet-filtered, best first)", self.option_clip_coupons),
             3: ("Purchases Summary", self.option_purchases_summary),
             4: ("Points Balance", self.option_points_balance),
-            5: ("Complete Kroger’s Survey (to earn 50 points)", self.option_survey),
+            5: ("Get the receipt survey link (Kroger awards fuel points once you finish it)", self.option_survey),
             6: ("Sign in via browser window (saves the session)", self.option_login),
+            7: ("Rewards: expiring points and grocery vs fuel", self.option_rewards),
             8: ("Re-Enter username/password", self.prompt_credentials),
         }
         while True:
@@ -147,46 +176,78 @@ class KrogerCLI:
 
     # ------------------------------------------------------------ operations
 
-    def _missing_survey_fields(self):
-        profile = self.config["profile"]
-        return [f for f in helper.survey_mandatory_fields if not profile.get(f, "")]
+    def option_survey(self, *, mark_done: str | None = None, list_only: bool = False) -> dict:
+        """Honest survey helper: hands you the pre-filled link and tracks which Entry IDs you finished."""
+        domain = self.domain
+        if list_only or mark_done:
+            account = self.account_key
+        if list_only:
+            surveys = self.store.list_surveys(domain, account)
+            if surveys:
+                table = Table(title="Tracked receipt surveys")
+                for column in ("Entry ID", "Receipt date", "Status", "Completed"):
+                    table.add_column(column)
+                for row in surveys:
+                    table.add_row(escape(row["entry_id"]), row["receipt_date"] or "-", row["status"],
+                                  (row["completed_at"] or "-")[:10])
+                self.show(table)
+            else:
+                self.show("No surveys tracked yet. Run `kroger survey` after a shopping trip.")
+            return {"ok": True, "count": len(surveys), "surveys": surveys}
 
-    def _get_details_for_survey(self) -> None:
-        if not self.config.get("profile", "first_name", fallback=""):
-            self.console.print("[bold]Retrieving the account info needed for the survey form. Please wait..[/bold]")
-            self.option_account_info()
+        if mark_done:
+            entry_id = mark_done.strip()
+            was_tracked = self.store.get_survey(domain, account, entry_id) is not None
+            row = self.store.mark_survey_completed(domain, account, entry_id)
+            self.show(f"[bold]Marked survey {escape(entry_id)} as completed.[/bold]")
+            return {"ok": True, "entry_id": entry_id, "was_tracked": was_tracked, "survey": row}
 
-        missing = self._missing_survey_fields()
-        if not missing:
-            return
-        if not self.interactive:
-            raise KrogerError("The survey needs these profile fields in config.ini [profile]: "
-                              + ", ".join(missing) + " (or run `kroger survey` interactively).")
-        self.console.print("[bold]We need some extra information in order to fill out the feedback form.[/bold]")
-        for field in missing:
-            value = click.prompt(helper.survey_field_labels[field], type=int if field == "age" else str)
-            self.config["profile"][field] = str(value)
-        self.settings.save()
-
-    def option_survey(self) -> dict:
-        self._get_details_for_survey()
-        if not self.api.complete_survey():
-            raise KrogerAPIError("Couldn't complete the feedback form.")
-        self.show("[bold]The feedback form has been completed successfully![/bold]")
-        return {"ok": True, "survey_completed": True}
+        info = self.api.get_latest_survey_link()
+        account = self.account_key
+        existing = self.store.get_survey(domain, account, info["entry_id"])
+        if existing and existing["status"] == "completed":
+            self.show(f"The survey for your latest receipt ({escape(info['entry_id'])}, {info['receipt_date']}) is "
+                      "already marked completed. Nothing to do until your next trip.")
+            return {"ok": True, "status": "completed", "already_completed": True, "new": False, **info,
+                    "survey": existing}
+        row = existing or self.store.record_survey(domain, account, info["entry_id"],
+                                                   receipt_date=info["receipt_date"], survey_url=info["survey_url"])
+        self.show(f"Latest receipt: {info['receipt_date']} {info['receipt_time']}, Entry ID "
+                  f"[bold]{escape(info['entry_id'])}[/bold]")
+        self.show("Open this pre-filled link and answer the survey yourself (Kroger awards the fuel points):")
+        # soft_wrap keeps the URL and the command copy-pasteable (no inserted line breaks).
+        self.show(info["survey_url"], soft_wrap=True, markup=False, highlight=False)
+        self.show(f"When you are done, run: [bold]kroger survey --mark-done {escape(info['entry_id'])}[/bold]",
+                  soft_wrap=True)
+        return {"ok": True, "status": "pending", "already_completed": False, "new": existing is None, **info,
+                "survey": row}
 
     def option_account_info(self) -> dict:
         info = self.api.get_account_info()
         if not info:
             raise KrogerAPIError("Couldn't retrieve the account info.")
-        helper.map_account_info(self.config, info)
+        section = self.profile_section
+        helper.map_account_info(self.config, info, section)
         self.settings.save()
-        profile = self.settings.profile()
+        profile = self.settings.profile(section)
         self.show(list(profile.items()))
         return {"ok": True, "profile": profile}
 
-    def option_points_balance(self) -> dict:
+    def _fetch_points(self) -> tuple[list, str]:
+        """Live (or cached) points summary and its original fetch time; the snapshot is saved once."""
         balance = self.api.get_points_balance()
+        if not balance:
+            raise KrogerAPIError(f"Couldn't retrieve the points balance. See https://www.{self.domain}/account/dashboard")
+        fetched = self.api.fetched_at.get("get_points_balance") or time.time()
+        captured_at = datetime.datetime.fromtimestamp(fetched, datetime.timezone.utc).isoformat(timespec="microseconds")
+        records = rewards.points_records(balance, today=datetime.date.fromtimestamp(fetched))
+        if records:
+            self._persist("the points snapshot", lambda st: st.record_points(self.domain, self.account_key, records,
+                                                                             captured_at=captured_at))
+        return balance, captured_at
+
+    def option_points_balance(self) -> dict:
+        balance, _ = self._fetch_points()
         programs = []
         for item in balance or []:
             if not isinstance(item, dict):
@@ -207,6 +268,47 @@ class KrogerCLI:
         for p in programs:
             self.show(f"{p['name']}: [bold]{p['description']}[/bold]")
         return {"ok": True, "programs": programs}
+
+    def option_rewards(self, *, tank_gallons: float = 10.0, warn_days: int = 7, offline: bool = False) -> dict:
+        """Points expiry warnings and the grocery-vs-fuel redemption recommendation."""
+        if offline:
+            rows = self.store.latest_points(self.domain, self.account_key)
+            balance = [r["raw"] for r in rows if isinstance(r.get("raw"), dict)]
+            if not balance:
+                raise KrogerError("No saved points snapshot for this account yet; run `kroger rewards` (or "
+                                  "`kroger points-balance`) online first.")
+            captured_at = rows[0]["captured_at"]
+        else:
+            balance, captured_at = self._fetch_points()
+        # Month inference is anchored to when the balance was fetched, so a cached or saved snapshot
+        # read after month-end gives the same expiry online and offline.
+        try:
+            captured_on = datetime.datetime.fromisoformat(captured_at).astimezone().date()
+        except ValueError:
+            captured_on = None
+        report = rewards.analyze_rewards(balance, tank_gallons=tank_gallons, warn_days=warn_days,
+                                         captured_on=captured_on)
+        if not report.buckets:
+            raise KrogerAPIError("The points summary contained no points programs.")
+
+        table = Table(title=f"Fuel points (as of {report.as_of}, fetched {captured_at[:16]})")
+        for column in ("Program", "Points", "Earned", "Expires", "Days left", "Grocery value", "Fuel value"):
+            table.add_column(column)
+        for b in report.buckets:
+            days = f"[bold red]{b.days_until_expiry}[/bold red]" if b.expiring_soon else str(b.days_until_expiry)
+            table.add_row(escape(b.program_name), f"{b.points:,}", b.earning_month, b.expires_on, days,
+                          f"${b.grocery_value_cents / 100:.2f}", f"${b.fuel_value_cents / 100:.2f}")
+        self.show(table)
+        self.show(f"[bold]Recommendation: {report.recommendation}[/bold] - {report.rationale}")
+        self.show(f"With {report.total_points:,} points: ${report.grocery_value_cents / 100:.2f} off groceries today, "
+                  f"or ${report.fuel_value_cents / 100:.2f} off a {report.fuel_gallons_applied:g}-gallon fill-up.")
+        if report.expiring_points:
+            self.show(f"[bold red]{report.expiring_points:,} points (${report.expiring_value_cents / 100:.2f}) "
+                      f"expire within {warn_days} days.[/bold red]")
+        for note in report.notes:
+            self.show(f"[dim]{escape(note)}[/dim]")
+        return {"ok": True, "offline": offline, "snapshot_captured_at": captured_at if offline else None,
+                "fetched_at": captured_at, **report.to_dict()}
 
     # --------------------------------------------------------------- coupons
 
@@ -234,15 +336,32 @@ class KrogerCLI:
                           escape("; ".join(p.reasons) or "-"), escape(c.coupon_id))
         return table
 
+    def _history_terms(self, no_history: bool) -> list[str]:
+        if no_history:
+            return []
+        try:
+            return self.store.history_terms(self.domain, self.account_key)
+        except StoreError as exc:
+            self.console.print(f"[yellow]Warning: purchase history unavailable: {exc}[/yellow]")
+            return []
+
+    def _save_clipped(self, coupons) -> None:
+        coupons = list(coupons)
+        if coupons:
+            self._persist("clipped coupons",
+                          lambda st: st.record_clipped_coupons(self.domain, self.account_key, coupons))
+
     def option_offers(self, *, diet: str | None = None, diet_file=None, include_review: bool = False,
                       include_cashback: bool = False, list_file=None, limit: int | None = None,
-                      unclipped_only: bool = False) -> dict:
+                      unclipped_only: bool = False, no_history: bool = False) -> dict:
         """Read-only ranked view of available coupons (never clips anything)."""
         diet_config = self._diet_config(diet, diet_file, include_review)
         shopping = load_shopping_list(list_file) if list_file else []
         catalog = self.api.fetch_coupons(include_cashback)
+        history = self._history_terms(no_history)
+        self._save_clipped(c for c in catalog.coupons if c.is_clipped)
         plan = select_coupons(catalog, diet_config=diet_config, include_cashback=include_cashback,
-                              shopping_list=shopping)
+                              shopping_list=shopping, history_terms=history)
         rows = [(p, "would_clip") for p in plan.selected] + [(p, "over_cap") for p in plan.skipped_cap]
         if not unclipped_only:
             rows += [(p, "clipped") for p in plan.already_clipped_items]
@@ -265,6 +384,7 @@ class KrogerCLI:
             "diet": diet_config.to_dict(),
             "include_review": plan.include_review,
             "include_cashback": include_cashback,
+            "history_terms": len(history),
             "effective_cap": plan.effective_cap,
             "already_clipped": plan.already_clipped,
             "remaining_slots": plan.remaining_slots,
@@ -280,16 +400,25 @@ class KrogerCLI:
 
     def option_clip_coupons(self, *, dry_run: bool = False, diet: str | None = None, diet_file=None,
                             include_review: bool = False, include_cashback: bool = False, list_file=None,
-                            limit: int | None = None, cap: int | None = None, ids: str | None = None) -> dict:
+                            limit: int | None = None, cap: int | None = None, ids: str | None = None,
+                            no_history: bool = False) -> dict:
         diet_config = self._diet_config(diet, diet_file, include_review)
         shopping = load_shopping_list(list_file) if list_file else []
         # A real clip run re-reads coupons so the cap math uses live clipped counts.
         catalog = self.api.fetch_coupons(include_cashback, fresh=not dry_run)
+        history = self._history_terms(no_history)
         plan = select_coupons(catalog, diet_config=diet_config, include_cashback=include_cashback,
-                              shopping_list=shopping, limit=limit, cap=cap, ids=parse_ids(ids))
+                              shopping_list=shopping, history_terms=history, limit=limit, cap=cap,
+                              ids=parse_ids(ids))
         result = self.api.clip_selected_coupons(plan, dry_run=dry_run)
         if not isinstance(result, dict):
             raise KrogerAPIError("Couldn't clip the coupons.")
+        if not dry_run:  # a preview never changes clip history (and therefore future rankings)
+            self._save_clipped(c for c in catalog.coupons if c.is_clipped)
+            by_id = {c.coupon_id: c for c in catalog.coupons}
+            done = [by_id[e["coupon_id"]] for e in result["clipped_coupons"] + result["already_clipped_coupons"]
+                    if e.get("coupon_id") in by_id]
+            self._save_clipped(done)
 
         if dry_run:
             self.show(self._offer_table("Dry run: coupons that would be clipped",
@@ -317,6 +446,7 @@ class KrogerCLI:
         data = helper.process_purchases_summary(purchases) if purchases is not None else None
         if data is None:
             raise KrogerAPIError("Couldn't retrieve the purchases (or there are none).")
+        self._persist("receipts", lambda st: st.record_purchases(self.domain, self.account_key, purchases))
         first = data["first_purchase"]["transactionTime"][:10]
         last = data["last_purchase"]["transactionTime"][:10]
         total = data["total"]
@@ -336,3 +466,76 @@ class KrogerCLI:
             "years": {str(k): v for k, v in data["years"].items()},
             "total": total,
         }
+
+    # ---------------------------------------------------------------- planner
+
+    def _offline_catalog(self, include_cashback: bool) -> tuple[CouponCatalog, str, float | None]:
+        """Last known coupon catalog reconciled with SQLite clip history; never opens a browser.
+
+        The catalog's explicit clip state wins over history observed before it was fetched; history wins
+        only when a coupon was seen clipped after the catalog (e.g. by `kroger clip-coupons`).
+        """
+        history = self.store.recent_clipped_coupons(self.domain, self.account_key, limit=None)
+        cached = self.api.cached_coupons(include_cashback)
+        catalog, fetched = cached if cached else (CouponCatalog(), None)
+        unclipped = {c.coupon_id for c in catalog.coupons if not c.is_clipped}
+        updates = []
+        for row in history:
+            try:
+                seen = datetime.datetime.fromisoformat(row["seen_at"]).timestamp()
+            except (TypeError, ValueError):
+                seen = None
+            if fetched is not None and (seen is None or seen <= fetched):
+                continue
+            if row["coupon_id"] in unclipped and catalog.clipped_count is not None:
+                catalog.clipped_count += 1
+            fields = {k: v for k, v in {**(row["coupon"] or {}), **row}.items() if v is not None}
+            fields.setdefault("title", row["coupon_id"])
+            updates.append(Coupon.from_dict({**fields, "is_clipped": True, "source": "history"}))
+        catalog = CouponCatalog(updates).merge(catalog)
+        return catalog, ("cache" if cached else "history" if history else "none"), fetched
+
+    def option_plan(self, items=(), *, list_file=None, offline: bool = False, diet: str | None = None,
+                    diet_file=None, include_review: bool = False, include_cashback: bool = False,
+                    credit: bool = True, dashpass_min_cents: int = 1200) -> dict:
+        """Route a shopping list to in-store Kroger (with coupons) or a DoorDash credit order."""
+        wanted = [i for i in items if i and i.strip()] + (load_shopping_list(list_file) if list_file else [])
+        if not wanted:
+            raise KrogerError("No items to plan; pass them as arguments or with --list FILE.")
+        diet_config = self._diet_config(diet, diet_file, include_review)
+        fetched = time.time()
+        if offline:
+            catalog, source, fetched = self._offline_catalog(include_cashback)
+        else:
+            catalog, source = self.api.fetch_coupons(include_cashback), "live"
+            self._save_clipped(c for c in catalog.coupons if c.is_clipped)
+        command = ["kroger", "--domain", self.domain, "clip-coupons"]
+        command += ["--diet", diet] if diet else []
+        command += ["--diet-file", str(Path(diet_file).expanduser().resolve())] if diet_file else []
+        command += ["--include-review"] if include_review else []
+        plan = plan_shopping_list(wanted, catalog=catalog, diet_config=diet_config, include_review=include_review,
+                                  credit_available=credit, dashpass_min_cents=dashpass_min_cents,
+                                  include_cashback=include_cashback, clip_command=command)
+        stale = source != "live" and (fetched is None or time.time() - fetched > COUPON_CACHE_TTL)
+        fetched_iso = (datetime.datetime.fromtimestamp(fetched, datetime.timezone.utc).isoformat(timespec="seconds")
+                       if fetched else None)
+
+        table = Table(title=f"Shopping plan ({diet_config.profile}, coupons: {source})")
+        for column in ("Item", "Route", "Diet", "Why", "Coupons"):
+            table.add_column(column)
+        colours = {"in_store": "green", "doordash_credit_candidate": "cyan", "blocked_diet": "red"}
+        for item in plan.items:
+            coupons = ", ".join(f"{m.coupon_id}{'' if m.clipped else ' (clip)'}" for m in item.matches[:3]) or "-"
+            route = f"[{colours[item.route]}]{item.route.replace('_', ' ')}[/{colours[item.route]}]"
+            table.add_row(escape(item.item), route, item.verdict.status, escape(item.reason), escape(coupons))
+        self.show(table)
+        if offline and source == "none":
+            self.show("[yellow]No cached coupons or clip history yet; run `kroger offers` online to fill the "
+                      "cache.[/yellow]")
+        elif stale:
+            self.show(f"[yellow]Coupon data is stale (fetched {fetched_iso or 'at an unknown time'}); deals may have "
+                      "changed. Run `kroger offers` online to refresh.[/yellow]")
+        for note in plan.guidance:
+            self.show(f"- {escape(note)}", soft_wrap=True)
+        return {"ok": True, "offline": offline, "catalog_source": source, "catalog_fetched_at": fetched_iso,
+                "catalog_stale": stale, "diet": diet_config.to_dict(), **plan.to_dict()}

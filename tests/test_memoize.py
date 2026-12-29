@@ -29,7 +29,10 @@ def test_roundtrip_perms_and_json_format():
     path = cfg.cache_file()
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     data = json.loads(path.read_text())
-    assert data["version"] == 1 and len(data["entries"]) == 1
+    assert data["version"] == 2 and len(data["entries"]) == 1
+    data["version"] = 1  # An older client could cache data under the wrong account.
+    path.write_text(json.dumps(data))
+    assert cache.get(("kroger.com", "acct", "f")) is MISSING
 
 
 def test_isolation_by_domain_account_func():

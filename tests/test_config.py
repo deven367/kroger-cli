@@ -14,8 +14,9 @@ def mode(path):
 def test_overrides_win(isolated_env):
     assert cfg.config_dir() == isolated_env["config"]
     assert cfg.config_file() == isolated_env["config"] / "config.ini"
-    assert cfg.browser_profile_dir() == isolated_env["data"] / "browser-profile"
-    assert cfg.storage_state_file() == isolated_env["data"] / "storage_state.json"
+    assert cfg.browser_profile_dir() == isolated_env["data"] / "sessions" / "kroger.com" / "browser-profile"
+    assert cfg.storage_state_file("ralphs.com") == (isolated_env["data"] / "sessions" / "ralphs.com"
+                                                    / "storage_state.json")
     assert cfg.cache_file() == isolated_env["cache"] / "cache.json"
 
 
