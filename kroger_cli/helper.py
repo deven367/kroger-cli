@@ -1,3 +1,8 @@
+import json
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+CENT = Decimal('0.01')
+
 stores = {
     1: {
         'label': 'Kroger',
@@ -72,89 +77,110 @@ survey_states_mapping = {'AL': 1, 'AK': 2, 'AZ': 3, 'AR': 4, 'CA': 5, 'CO': 6, '
                          'VT': 47, 'VA': 48, 'WA': 49, 'WV': 50, 'WI': 51, 'WY': 52}
 
 
-def process_purchases_summary(purchases):
-    default_dict = {
-        'total': 0.00,
-        'total_savings': 0.00,
-        'store_visits': 0,
-    }
-    years = {}
-    total = dict(default_dict)
-    first_purchase = None
-    last_purchase = None
-
-    for purchase in purchases:
-        if first_purchase is None:
-            first_purchase = purchase
-
-        last_purchase = purchase
-
-        year = int(purchase['transactionTime'][:4])
-        if year not in years:
-            years[year] = dict(default_dict)
-
-        if 'total' in purchase:
-            years[year]['total'] += purchase['total']
-            years[year]['store_visits'] += 1
-            total['total'] += purchase['total']
-            total['store_visits'] += 1
-
-        if 'totalSavings' in purchase:
-            years[year]['total_savings'] += purchase['totalSavings']
-            total['total_savings'] += purchase['totalSavings']
-
-    if last_purchase is None:
+def _to_decimal(value):
+    """Decimal for numeric-looking values; ``None`` for missing/garbage."""
+    if value is None or isinstance(value, bool):
         return None
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return result if result.is_finite() else None
+
+
+def _money(value):
+    return float(value.quantize(CENT, rounding=ROUND_HALF_UP))
+
+
+def process_purchases_summary(purchases):
+    """Aggregate receipts per year; ``None`` when there is nothing usable.
+
+    Receipts are sorted by ``transactionTime`` (entries without a usable one are
+    skipped), sums use :class:`~decimal.Decimal`, and the returned totals are
+    floats rounded to cents.
+    """
+    dated = []
+    for purchase in purchases or []:
+        if not isinstance(purchase, dict):
+            continue
+        when = purchase.get('transactionTime')
+        if isinstance(when, str) and len(when) >= 4 and when[:4].isdigit():
+            dated.append(purchase)
+    if not dated:
+        return None
+    dated.sort(key=lambda p: p['transactionTime'])
+
+    def bucket():
+        return {'total': Decimal('0'), 'total_savings': Decimal('0'), 'store_visits': 0}
+
+    years = {}
+    total = bucket()
+    for purchase in dated:
+        year = years.setdefault(int(purchase['transactionTime'][:4]), bucket())
+        amount = _to_decimal(purchase.get('total'))
+        if amount is not None:
+            for agg in (year, total):
+                agg['total'] += amount
+                agg['store_visits'] += 1
+        savings = _to_decimal(purchase.get('totalSavings'))
+        if savings is not None:
+            for agg in (year, total):
+                agg['total_savings'] += savings
+
+    def finish(agg):
+        return {'total': _money(agg['total']), 'total_savings': _money(agg['total_savings']),
+                'store_visits': agg['store_visits']}
 
     return {
-        'years': years,
-        'total': total,
-        'first_purchase': first_purchase,
-        'last_purchase': last_purchase,
+        'years': {key: finish(years[key]) for key in sorted(years)},
+        'total': finish(total),
+        'first_purchase': dated[0],
+        'last_purchase': dated[-1],
     }
+
+
+_PROFILE_FIELDS = {
+    'first_name': ('firstName',),
+    'last_name': ('lastName',),
+    'email_address': ('emailAddress',),
+    'loyalty_card_number': ('loyaltyCardNumber',),
+    'mobile_phone': ('mobilePhoneNumber',),
+    'address_line1': ('address', 'addressLine1'),
+    'address_line2': ('address', 'addressLine2'),
+    'city': ('address', 'city'),
+    'state': ('address', 'stateCode'),
+    'zip': ('address', 'zip'),
+}
 
 
 def map_account_info(config, account_info):
-    if account_info['firstName']:
-        config['profile']['first_name'] = account_info['firstName']
-    if account_info['lastName']:
-        config['profile']['last_name'] = account_info['lastName']
-    if account_info['emailAddress']:
-        config['profile']['email_address'] = account_info['emailAddress']
-    if account_info['loyaltyCardNumber']:
-        config['profile']['loyalty_card_number'] = account_info['loyaltyCardNumber']
-    if account_info['mobilePhoneNumber']:
-        config['profile']['mobile_phone'] = account_info['mobilePhoneNumber']
-
-    if account_info['address']['addressLine1']:
-        config['profile']['address_line1'] = account_info['address']['addressLine1']
-    if account_info['address']['addressLine2']:
-        config['profile']['address_line2'] = account_info['address']['addressLine2']
-    if account_info['address']['city']:
-        config['profile']['city'] = account_info['address']['city']
-    if account_info['address']['stateCode']:
-        config['profile']['state'] = account_info['address']['stateCode']
-    if account_info['address']['zip']:
-        config['profile']['zip'] = account_info['address']['zip']
-
+    for field, path in _PROFILE_FIELDS.items():
+        value = account_info
+        for part in path:
+            value = value.get(part) if isinstance(value, dict) else None
+        if value:
+            config['profile'][field] = str(value)
     return config
 
 
 def get_survey_injection_js(config):
-    loyalty_card_number = config['profile']['loyalty_card_number']
-    first_name = config['profile']['first_name']
-    last_name = config['profile']['last_name']
-    address_line1 = config['profile']['address_line1']
-    if 'address_line2' in config['profile']:
-        address_line2 = config['profile']['address_line2']
-    else:
-        address_line2 = ''
-    city = config['profile']['city']
-    zip = config['profile']['zip']
-    mobile_phone = config['profile']['mobile_phone']
-    email_address = config['profile']['email_address']
-    state_value = survey_states_mapping[config['profile']['state']]
-    age = config['profile']['age']
+    profile = config['profile']
+
+    def js_str(field):
+        # json.dumps yields a safely quoted JS string literal (no injection via quotes).
+        return json.dumps(profile.get(field, '') or '')
+
+    loyalty_card_number = js_str('loyalty_card_number')
+    first_name = js_str('first_name')
+    last_name = js_str('last_name')
+    address_line1 = js_str('address_line1')
+    address_line2 = js_str('address_line2')
+    city = js_str('city')
+    zip = js_str('zip')
+    mobile_phone = js_str('mobile_phone')
+    email_address = js_str('email_address')
+    state_value = json.dumps(str(survey_states_mapping.get(str(profile.get('state', '')).upper(), '')))
+    age = int(profile.get('age', 0) or 0)
 
     js = f"""
         () => {{
@@ -212,50 +238,50 @@ def get_survey_injection_js(config):
             }}
             card_number = document.getElementById('R003006');
             if (card_number) {{
-                card_number.value = '{loyalty_card_number}';
+                card_number.value = {loyalty_card_number};
             }}
 
             first_name = document.getElementById('S003014');
             if (first_name) {{
-                first_name.value = '{first_name}';
+                first_name.value = {first_name};
             }}
             last_name = document.getElementById('S003015');
             if (last_name) {{
-                last_name.value = '{last_name}';
+                last_name.value = {last_name};
             }}
             address_line1 = document.getElementById('S003016');
             if (address_line1) {{
-                address_line1.value = '{address_line1}';
+                address_line1.value = {address_line1};
             }}
             address_line2 = document.getElementById('S003017');
             if (address_line2) {{
-                address_line2.value = '{address_line2}';
+                address_line2.value = {address_line2};
             }}
             city = document.getElementById('S003018');
             if (city) {{
-                city.value = '{city}';
+                city.value = {city};
             }}
             zip = document.getElementById('S003020');
             if (zip) {{
-                zip.value = '{zip}';
+                zip.value = {zip};
             }}
             mobile_phone = document.getElementById('S003021');
             if (mobile_phone) {{
-                mobile_phone.value = '{mobile_phone}';
+                mobile_phone.value = {mobile_phone};
             }}
             email_address = document.getElementById('S003022');
             if (email_address) {{
-                email_address.value = '{email_address}';
+                email_address.value = {email_address};
             }}
             email_address2 = document.getElementById('S003023');
             if (email_address2) {{
-                email_address2.value = '{email_address}';
+                email_address2.value = {email_address};
             }}
             state = document.getElementById('S003019');
             if (state) {{
-                state.value = '{state_value}';
+                state.value = {state_value};
             }}
-            
+
             return '';
         }}
     """

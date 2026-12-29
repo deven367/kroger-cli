@@ -13,27 +13,62 @@ I got tired of manually applying the digital coupons while grocery shopping and 
 
 The script works on kroger.com and other Kroger-owned grocery stores (Ralphs, Fry's, Fred Meyer, Dillons, Food 4 Less, [etc](https://en.wikipedia.org/wiki/Kroger#Chains)).
 
-Install/Download
-----------------
+Install
+-------
 
-### Windows
+Requires Python 3.9+ and [uv](https://docs.astral.sh/uv/).
 
-You can download the latest version from the GitHub's [releases tab](https://github.com/Shmakov/kroger-cli/releases).
+```bash
+git clone https://github.com/Shmakov/kroger-cli.git && cd kroger-cli
+uv sync
+uv run kroger --help
+```
 
-### Linux
+A Chromium-family browser is auto-detected (`/usr/bin/chromium`, `google-chrome`, macOS Chrome). Set
+`KROGER_BROWSER=/path/to/chrome` to pick one, or run `uv run playwright install chromium` to use Playwright's build.
 
-* Clone the repository: `git clone git@github.com:Shmakov/kroger-cli.git && cd ./kroger-cli`
-* Creating virtual environment: `python3.8 -m venv ./venv` (you might need to install `sudo apt-get install python3.8-venv`)
-* And activate it: `source venv/bin/activate`
-* Install the requirements: `pip install -r requirements.txt`
-* And you should be able to launch the project: `python -m kroger_cli`
+Signing in
+----------
+
+Sign in once in a real browser window; later commands reuse the saved session headlessly:
+
+```bash
+kroger login            # opens a browser window, saves the session
+kroger login --status   # offline check of the saved session
+kroger logout           # deletes the saved session and browser profile
+```
+
+On a headless host (no `DISPLAY`/`WAYLAND_DISPLAY`), run `kroger login` on a machine with a display, copy its
+`storage_state.json` over, and run `kroger login --import-state <path>`. Alternatively set `KROGER_EMAIL` and
+`KROGER_PASSWORD` for an email/password fallback (MFA or bot challenges can still block headless sign-in).
+
+Files live in XDG directories (override with `KROGER_CONFIG_DIR`, `KROGER_DATA_DIR`, `KROGER_CACHE_DIR`):
+
+* `~/.config/kroger-cli/config.ini` (store domain, optional credentials, profile; mode `0600`)
+* `~/.local/share/kroger-cli/browser-profile/` and `storage_state.json` (session; `0700`/`0600`)
+* `~/.cache/kroger-cli/cache.json` (one-hour response cache; skip with `--no-cache`)
 
 CLI Commands
 ------------
 
-The application support non-interactive mode by passing a name of a command. An example on how to complete Kroger's Survey: `kroger-cli survey`.
+Run `kroger --help` for all commands, or run `kroger` without a command for the interactive menu. Global options:
 
-Please use `kroger-cli --help` to see list of all available commands. Alternatively you can run the application without any command to launch the interactive mode (you can see the screenshot of it below).
+* `--json`: print one JSON document on stdout (progress goes to stderr); failures print `{"ok": false, "error": ...}`
+* `--domain ralphs.com`: choose the store (also `KROGER_DOMAIN`); unknown domains are rejected
+* `--no-cache`, `--headed` (alias `--disable-headless`)
+
+Every command exits non-zero on failure, so it is safe to script, e.g. `kroger --json points-balance`.
+
+Set `KROGER_NO_SANDBOX=1` only if Chromium's sandbox cannot start (some containers).
+
+Development
+-----------
+
+```bash
+uv sync --dev
+uv run pytest
+uv run ruff check .
+```
 
 Screenshots
 -----------
@@ -61,7 +96,7 @@ Screenshots
 Side Notes
 ----------
 
-The initial plan was to use plain HTTP (and `requests` package), however I couldn't sign in to the Kroger's website using it. Possibly had to do with csrf token validation and/or JavaScript-based protection. Because of that I had to use `pyppeteer`, which is a python's port of `Puppeteer` (Headless Chrome).
+The initial plan was to use plain HTTP (and `requests` package), however I couldn't sign in to the Kroger's website using it. Possibly had to do with csrf token validation and/or JavaScript-based protection. Because of that the CLI drives a real browser with Playwright.
 
 ### TODO
 
