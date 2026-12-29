@@ -1,11 +1,4 @@
-"""Stdlib client for the official Kroger Public Developer API (https://developer.kroger.com).
-
-Uses the OAuth2 client-credentials grant (``product.compact`` scope): store
-lookup plus local regular/promo prices, aisles and stock. No browser, no
-customer data. Register an app at developer.kroger.com and export
-``KROGER_CLIENT_ID``/``KROGER_CLIENT_SECRET`` (or put them under ``[api]`` in
-``config.ini``).
-"""
+"""Store locations and local prices via the Kroger Public API (OAuth2 client credentials)."""
 
 from __future__ import annotations
 
@@ -18,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
+from http.client import HTTPException
 
 from kroger_cli.errors import KrogerAPIError, KrogerAuthError, KrogerError, sanitize
 
@@ -33,13 +27,18 @@ def api_base_url(value: str | None = None) -> str:
     the client secret is sent to whatever host this names.
     """
     base = (value or os.environ.get("KROGER_API_BASE") or DEFAULT_BASE_URL).rstrip("/")
-    parts = urllib.parse.urlsplit(base)
+    try:
+        parts = urllib.parse.urlsplit(base)
+        if not parts.hostname or parts.username is not None or parts.port == 0:
+            raise ValueError
+    except ValueError:
+        raise KrogerError("Invalid Kroger API base URL.") from None
     if os.environ.get("KROGER_API_ALLOW_CUSTOM_BASE") != "1" and (
             parts.scheme != "https" or parts.hostname not in TRUSTED_HOSTS):
-        raise KrogerError(f"Refusing Kroger API base {base!r}: expected https://{'|'.join(sorted(TRUSTED_HOSTS))}/v1 "
+        raise KrogerError(f"Refusing Kroger API base: expected https://{'|'.join(sorted(TRUSTED_HOSTS))}/v1 "
                           "(set KROGER_API_ALLOW_CUSTOM_BASE=1 to override).")
     if parts.scheme not in ("http", "https"):
-        raise KrogerError(f"Unsupported Kroger API base {base!r}.")
+        raise KrogerError("Unsupported Kroger API base scheme.")
     return base
 
 
@@ -101,7 +100,7 @@ class Product:
         return cls(
             str(data.get("productId") or ""), str(data.get("upc") or ""), data.get("description") or "",
             data.get("brand") or "", item.get("size") or "", [str(c) for c in data.get("categories") or []],
-            regular, promo, promo is not None and (regular is None or promo < regular),
+            regular, promo, promo is not None and regular is not None and promo < regular,
             list(dict.fromkeys(a for a in aisles if a)), (item.get("inventory") or {}).get("stockLevel"),
             fulfillment.get("inStore"), fulfillment.get("delivery"))
 
@@ -117,7 +116,8 @@ class Product:
     def price_summary(self) -> dict:
         """The in-store price facts the planner attaches to an item (for comparison with a dd-cli cart)."""
         return {"regular_cents": self.regular_cents, "promo_cents": self.promo_cents, "on_sale": self.on_sale,
-                "aisles": list(self.aisles), "upc": self.upc, "description": self.description, "size": self.size}
+                "aisles": list(self.aisles), "upc": self.upc, "description": self.description, "size": self.size,
+                "stock_level": self.stock_level}
 
     def to_dict(self) -> dict:
         return {**asdict(self), "price_cents": self.price_cents, "savings_cents": self.savings_cents}
@@ -131,25 +131,26 @@ class KrogerPublicAPI:
         self.timeout = timeout
         self._tokens: dict[str, tuple[str, float]] = {}  # scope -> (access token, monotonic expiry)
 
-    def _secrets(self) -> list[str]:
+    def secrets(self) -> list[str]:
         basic = f"{self.client_id}:{self.client_secret}"
         return [self.client_secret or "", base64.b64encode(basic.encode()).decode(),
                 *(token for token, _ in self._tokens.values())]
 
     def _request(self, url: str, what: str, auth: str, data: bytes | None = None) -> dict:
-        secrets = self._secrets()
-        headers = {"Authorization": auth, "Accept": "application/json", "User-Agent": "kroger-cli"}
+        secrets = self.secrets()
+        headers = {"Accept": "application/json", "User-Agent": "kroger-cli"}
         if data is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         request = urllib.request.Request(url, data=data, headers=headers)  # noqa: S310 - base URL validated
+        request.add_unredirected_header("Authorization", auth)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as resp:  # noqa: S310
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            body = exc.read(300).decode("utf-8", "replace") if exc.fp else ""
+            exc.close()
             error = KrogerAuthError if exc.code in (401, 403) else KrogerAPIError
-            raise error(sanitize(f"Kroger API {what} failed: HTTP {exc.code} {exc.reason} {body}", secrets)) from None
-        except (urllib.error.URLError, OSError) as exc:
+            raise error(sanitize(f"Kroger API {what} failed: HTTP {exc.code} {exc.reason}", secrets)) from None
+        except (HTTPException, OSError) as exc:
             raise KrogerAPIError(sanitize(f"Kroger API {what} failed: {exc}", secrets)) from None
         except ValueError:  # JSON or UTF-8 decoding
             raise KrogerAPIError(f"Kroger API {what} returned invalid JSON.") from None
@@ -177,13 +178,16 @@ class KrogerPublicAPI:
         self._tokens[scope] = (token, time.monotonic() + max(lifetime - TOKEN_MARGIN, 0))
         return token
 
-    def _get(self, path: str, params: dict) -> list[dict]:
+    def _get(self, path: str, params: dict, parse) -> list:
         query = urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
         token = self._get_token()
         items = self._request(f"{self.base_url}{path}?{query}", f"GET {path}", f"Bearer {token}").get("data")
         if not isinstance(items, list):
             raise KrogerAPIError(f"Kroger API GET {path} returned no data list.")
-        return [i for i in items if isinstance(i, dict)]
+        try:
+            return [parse(i) for i in items if isinstance(i, dict)]
+        except (AttributeError, TypeError) as exc:
+            raise KrogerAPIError(f"Kroger API GET {path} returned malformed records.") from exc
 
     def search_locations(self, *, zip_code: str | None = None, lat: float | None = None, lon: float | None = None,
                          chain: str | None = None, radius_miles: int = 10, limit: int = 10) -> list[StoreLocation]:
@@ -194,7 +198,7 @@ class KrogerPublicAPI:
         params = {"filter.zipCode.near": str(zip_code).strip() if zip_code else None,
                   "filter.lat.near": None if zip_code else lat, "filter.lon.near": None if zip_code else lon,
                   "filter.radiusInMiles": radius_miles, "filter.chain": chain, "filter.limit": limit}
-        return [StoreLocation.from_api(d) for d in self._get("/locations", params)]
+        return self._get("/locations", params, StoreLocation.from_api)
 
     def search_products(self, term: str, *, location_id: str | None = None, brand: str | None = None,
                         limit: int = 10) -> list[Product]:
@@ -202,4 +206,4 @@ class KrogerPublicAPI:
         if len(term) < 3:
             raise KrogerError("Product search terms must be at least 3 characters.")
         params = {"filter.term": term, "filter.locationId": location_id, "filter.brand": brand, "filter.limit": limit}
-        return [Product.from_api(d) for d in self._get("/products", params)]
+        return self._get("/products", params, Product.from_api)

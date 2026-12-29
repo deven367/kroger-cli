@@ -1,6 +1,6 @@
-"""Dietary filter for coupon titles/descriptions.
+"""Dietary filter for product names and descriptions.
 
-Rules are plain keyword heuristics over the coupon text, evaluated in a fixed
+Rules are plain keyword heuristics over the product text, evaluated in a fixed
 order (first match wins):
 
 1. user ``deny`` words/phrases, then user ``allow`` words/phrases (``diet.toml``, whole-word match);
@@ -17,8 +17,7 @@ order (first match wins):
 7. dishes that often hide meat, broth, lard or egg -> ``review``;
 8. dairy (allowed), then a set-aside plant-based component, then everything else (allowed).
 
-``review`` items are skipped unless ``include_review`` is set, so uncertain
-coupons are never clipped by accident.
+``review`` items are blocked by the planner unless ``include_review`` is set.
 """
 
 from __future__ import annotations
@@ -212,7 +211,7 @@ def _rule(status: DietStatus, terms: _Terms, text: str, label: str, rule: str) -
 
 def classify_item(title: str, description: str = "", brand: str = "", categories: Iterable[str] = (),
                   departments: Iterable[str] = (), *, config: DietConfig | None = None) -> DietVerdict:
-    """Classify one product/coupon for ``config.profile`` (default lacto-vegetarian)."""
+    """Classify one product for ``config.profile`` (default lacto-vegetarian)."""
     config = config or DietConfig()
     profile = config.profile
     text = normalize(" ".join(str(part) for part in (title, description, brand) if part))
@@ -343,7 +342,10 @@ def load_diet_config(path: str | os.PathLike | None = None, *, profile: str | No
     (when not ``None``) override the file.
     """
     explicit = path is not None or bool(os.environ.get("KROGER_DIET_FILE"))
-    file = Path(path).expanduser() if path is not None else cfg.diet_config_file()
+    try:
+        file = Path(path).expanduser() if path is not None else cfg.diet_config_file()
+    except RuntimeError as exc:
+        raise ConfigError(f"Invalid diet file path: {exc}") from exc
     data: dict = {}
     source = None
     if file.is_file():

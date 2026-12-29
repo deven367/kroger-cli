@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "kroger-cli"
 version = "1.0.0"
-description = "Clip coupons and earn points at Kroger-owned grocery stores"
+description = "Store prices, sales, aisles, and diet-filtered shopping plans via the Kroger Public API"
 readme = "README.md"
 license = "MIT"
 authors = [
@@ -15,7 +15,6 @@ requires-python = ">=3.9"
 dependencies = [
     "click>=8.0",
     "rich>=13.0",
-    "playwright>=1.40",
     "tomli>=1.1; python_version < '3.11'",
 ]
 
