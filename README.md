@@ -1,97 +1,119 @@
-Kroger CLI
-==========
+# Kroger CLI
+
+[![CI](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/deven367/kroger-cli/blob/master/pyproject.toml)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+
+Unofficial Playwright-powered CLI for Kroger-family grocery stores (Kroger, Ralphs, Fry's, Fred Meyer, Dillons, Smith's, King Soopers, QFC, Mariano's, Food 4 Less, and [more](https://en.wikipedia.org/wiki/Kroger#Chains)).
+
+Automate diet-filtered coupon clipping, track expiring fuel points and grocery-vs-fuel redemptions, keep local purchase/clip history in SQLite, pull pre-filled receipt survey links, and plan shopping lists with machine-readable `--json` output.
 
 ![Display Purchases Summary](images/Purchases-Summary.gif)
 
-I got tired of manually applying the digital coupons while grocery shopping and decided to automate the process. While doing so I've added extra features, currently this python's cli can:
+## Features
 
-* Display basic information from your account (name, address, rewards card number, etc)
-* Hand you the pre-filled receipt survey link and track which receipts you have surveyed (`kroger survey`; you answer it yourself, Kroger awards the fuel points)
-* [Clip Digital Coupons](#coupons-and-dietary-filter) (best diet-compatible coupons first, verified, within the clip cap)
-* [Display Purchases Summary](#purchases-summary) (number of store visits and dollars spent)
-* [Retrieve Points Balance](#fuel-points-balance)
+- **One-time session auth (`kroger login`)** with isolated per-store browser profiles, headless session reuse, `--import-state` for headless servers, and an email/password Azure AD B2C fallback.
+- **Diet-filtered, priority-ranked coupon & Cash Back clipping (`kroger offers`, `kroger clip-coupons`)** that protects your household clip cap by ranking fuel-point multipliers, freebies, shopping-list & purchase-history matches, Weekly Digital Deals, and personalized offers first—with `--dry-run` and clip verification.
+- **Rewards & points optimizer (`kroger rewards`)** tracking month-end expiration and comparing grocery redemption ($1/100 pts, $10/day cap) vs. fuel redemption (10¢/gal, 10-gallon break-even).
+- **Shopping-list planner (`kroger plan`)** that diet-checks items, matches active/unclipped coupons, and routes items between in-store trips and monthly delivery-credit baskets (e.g. `dd-cli`).
+- **Honest receipt survey tracker (`kroger survey`)** that extracts your latest receipt's Entry ID, date, and time into a pre-filled `krogerstoresfeedback.com` link and tracks completed receipts in SQLite (no fabricated submissions).
+- **Script & agent friendly:** `--json` emits one JSON document to stdout (progress on stderr) with proper non-zero exit codes on every command.
 
-The script works on kroger.com and other Kroger-owned grocery stores (Ralphs, Fry's, Fred Meyer, Dillons, Food 4 Less, [etc](https://en.wikipedia.org/wiki/Kroger#Chains)).
-
-Install
--------
+## Install
 
 Requires Python 3.9+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/Shmakov/kroger-cli.git && cd kroger-cli
+git clone https://github.com/deven367/kroger-cli.git
+cd kroger-cli
 uv sync
 uv run kroger --help
 ```
 
-A Chromium-family browser is auto-detected (`/usr/bin/chromium`, `google-chrome`, macOS Chrome). Set
-`KROGER_BROWSER=/path/to/chrome` to pick one, or run `uv run playwright install chromium` to use Playwright's build.
+A Chromium-family browser is auto-detected (`/usr/bin/chromium`, `google-chrome`, macOS Chrome). Set `KROGER_BROWSER=/path/to/chrome` to pick one explicitly, or run `uv run playwright install chromium` to install Playwright's bundled browser.
 
-Signing in
-----------
+## Signing In
 
-Sign in once in a real browser window; later commands reuse the saved session headlessly:
+Sign in once in a real browser window; subsequent runs reuse the saved session headlessly:
 
 ```bash
-kroger login            # opens a browser window, saves the session
-kroger login --status   # offline check of the saved session
+kroger login            # opens a browser window and saves the session
+kroger login --status   # offline check of saved session state
 kroger logout           # deletes the saved session and browser profile
 ```
 
-On a headless host (no `DISPLAY`/`WAYLAND_DISPLAY`), run `kroger login` on a machine with a display, copy its
-`storage_state.json` over, and run `kroger login --import-state <path>`. Alternatively set `KROGER_EMAIL` and
-`KROGER_PASSWORD` for an email/password fallback (MFA or bot challenges can still block headless sign-in).
+**Headless servers:** run `kroger login` on a machine with a display, copy `storage_state.json` securely to your server, and run `kroger login --import-state <path>`. Alternatively, set `KROGER_EMAIL` and `KROGER_PASSWORD` for an email/password fallback (note that MFA or bot challenges may still block headless sign-in).
 
-Each store keeps its own session, and every online command first checks which account the browser is signed in
-to. If it is not the configured account (`KROGER_EMAIL` or the config username), or not the account this store's
-session was last verified as, the command stops without reading or changing anything; run `kroger logout` and
-sign in again. History, cache and profile data are kept per store and per account.
-If you used an earlier version with a shared browser profile, run `kroger login` once for each store.
-The new version ignores old cache entries because it cannot verify which account produced them.
+Sessions, caches, profiles, and SQLite records are isolated per store domain and verified account. If an online command detects a different signed-in account than configured, it stops without reading or modifying data—run `kroger logout` and sign in again.
 
-Files live in XDG directories (override with `KROGER_CONFIG_DIR`, `KROGER_DATA_DIR`, `KROGER_CACHE_DIR`):
+### Local Storage (XDG)
 
-* `~/.config/kroger-cli/config.ini` (store domain, optional credentials, profile; mode `0600`)
-* `~/.local/share/kroger-cli/sessions/<domain>/` with `browser-profile/`, `storage_state.json` and the verified
-  account hash `identity.json` (session; `0700`/`0600`)
-* `~/.cache/kroger-cli/cache.json` (response cache, plus the last known coupon catalog for `plan --offline`;
-  skip with `--no-cache`)
+Override base directories with `KROGER_CONFIG_DIR`, `KROGER_DATA_DIR`, or `KROGER_CACHE_DIR`:
 
-CLI Commands
-------------
+| Path | Permissions | Purpose |
+| --- | --- | --- |
+| `~/.config/kroger-cli/config.ini` | `0600` | Store domain, optional credentials, profile |
+| `~/.config/kroger-cli/diet.toml` | `0600` | Optional dietary profile and allow/deny overrides |
+| `~/.local/share/kroger-cli/sessions/<domain>/` | `0700` / `0600` | `browser-profile/`, `storage_state.json`, `identity.json` |
+| `~/.local/share/kroger-cli/kroger.db` | `0600` | SQLite history (points snapshots, receipts, clips, surveys) |
+| `~/.cache/kroger-cli/cache.json` | `0600` | Response cache and last coupon catalog (`--no-cache` to bypass) |
 
-Run `kroger --help` for all commands, or run `kroger` without a command for the interactive menu. Global options:
+## Commands
 
-* `--json`: print one JSON document on stdout (progress goes to stderr); failures, including invalid options
-  (exit code 2), print `{"ok": false, "error": ...}`
-* `--domain ralphs.com`: choose the store (also `KROGER_DOMAIN`); unknown domains are rejected
-* `--no-cache`, `--headed` (alias `--disable-headless`)
+Run `kroger --help` for full option lists, or `kroger` with no subcommand for the interactive menu.
 
-Every command exits non-zero on failure, so it is safe to script, e.g. `kroger --json points-balance`.
+| Command | Description |
+| --- | --- |
+| `kroger login [--status \| --import-state FILE]` | Sign in interactively, inspect session status, or import a saved session |
+| `kroger logout` | Delete the saved session and persistent browser profile |
+| `kroger offers` | Read-only ranked list of available coupons with diet verdicts and scores |
+| `kroger clip-coupons` | Clip top diet-compatible coupons within the clip cap (supports `--dry-run`, `--ids`, `--list`, `--limit`, `--cap`) |
+| `kroger rewards [--tank-gallons N] [--offline]` | Expiring fuel points and grocery-vs-fuel redemption recommendation |
+| `kroger plan [ITEMS...] [--list FILE] [--offline]` | Diet-check a shopping list, match coupons, and route in-store vs. delivery-credit items |
+| `kroger survey [--list \| --mark-done ID]` | Fetch pre-filled survey link for your latest receipt and track completion |
+| `kroger points-balance` | Display loyalty point balances and record a snapshot in SQLite |
+| `kroger purchases-summary` | Display yearly visit, spend, and savings totals (saved to SQLite) |
+| `kroger account-info` | Fetch and display account profile details |
 
-Set `KROGER_NO_SANDBOX=1` only if Chromium's sandbox cannot start (some containers).
+**Global flags:**
 
-Coupons and dietary filter
---------------------------
+- `--json` — Emit one JSON object to stdout; logs go to stderr. Failures (including invalid CLI flags, exit code 2) return `{"ok": false, "error": "..."}`.
+- `--domain <domain>` — Target another Kroger-family store, e.g. `ralphs.com` (or `KROGER_DOMAIN`). Unknown domains are rejected.
+- `--no-cache` — Bypass the on-disk response cache.
+- `--headed` / `--disable-headless` — Show the browser window for debugging.
+
+Set `KROGER_NO_SANDBOX=1` only inside restricted containers where Chromium's sandbox cannot initialize.
+
+## Coupons, Diet Filter & Ranking
 
 ```bash
-kroger offers                          # read-only ranked list with diet verdicts and reasons
-kroger clip-coupons --dry-run          # show what would be clipped; changes nothing
+kroger offers                                     # read-only ranked view
+kroger clip-coupons --dry-run                     # preview without clipping
 kroger clip-coupons --list groceries.txt --limit 40
-kroger clip-coupons --ids 123,456      # clip specific coupons (diet rules still apply)
+kroger clip-coupons --include-cashback            # include Cash Back offers
+kroger clip-coupons --ids 123,456                 # clip specific IDs (diet rules still apply)
 ```
 
-Coupons are ranked by fuel-point multipliers, free items, shopping-list matches (`--list`, one item per line),
-Weekly Digital Deals, personalized offers, then Cash Back (`--include-cashback`), with dollar value breaking ties.
-Selection stays within the account's clip cap (Kroger's reported cap, else 150; `--cap` can only lower it). Each
-clip is verified (a non-redirected 2xx JSON response or the button switching to "Unclip"; clips replayed through
-Kroger's API are re-checked once after a reload); failures are reported and exit non-zero.
+Coupons are ranked strictly in priority order so limited household clip slots go to maximum value:
 
-The default profile is `lacto-vegetarian` (no meat, fish, gelatin, lard or eggs; dairy and sweet baked goods are
-fine). Other profiles: `vegetarian`, `vegan`, `none` (`--diet`). Items that often hide meat, broth or egg (soups,
-chili, ramen, fried rice...), and generic "vegetarian"/MorningStar/Quorn products without an explicit vegan or
-egg-free label, are skipped unless `--include-review` is given. Optional overrides go in
-`~/.config/kroger-cli/diet.toml` (or `KROGER_DIET_FILE` / `--diet-file`):
+1. Fuel-point multipliers (e.g. 2× / 4× Fuel Points)
+2. Free items
+3. Shopping-list matches (`--list`, one item per line)
+4. Purchase & clip history matches from SQLite (`--no-history` to disable)
+5. Weekly Digital Deals
+6. Personalized / Best Customer offers
+7. Cash Back (`--include-cashback`)
+8. Dollar savings value as tiebreaker
+
+Selection respects Kroger's reported clip cap (default `150`; `--cap` can only lower it). Every clip is verified against a non-redirected 2xx JSON response or DOM state transition, with a post-batch reload check for API-replayed clips.
+
+### Dietary Profiles (`diet.toml`)
+
+The default profile is `lacto-vegetarian` (excludes meat, poultry, fish/seafood, meat/bone broth, gelatin, lard, savory egg dishes, shell eggs, and anchovy/fish/oyster sauces; allows dairy and sweet baked goods). Other profiles: `vegetarian`, `vegan`, `none` (`--diet`).
+
+Ambiguous dishes (soups, chili, ramen, fried rice, refried beans) and generic vegetarian brands without an explicit vegan or egg-free label are marked `review` and skipped unless `--include-review` is passed. Customize rules in `~/.config/kroger-cli/diet.toml` (or `KROGER_DIET_FILE` / `--diet-file`):
 
 ```toml
 profile = "lacto-vegetarian"
@@ -100,8 +122,27 @@ deny = ["Nestle"]         # whole words/brands always denied (wins over allow; "
 include_review = false
 ```
 
-Development
------------
+## Rewards Optimizer & Shopping Planner
+
+```bash
+kroger rewards --tank-gallons 12       # compare fuel (10c/gal) vs grocery ($1/100 pts)
+kroger rewards --offline --json        # check latest saved snapshot without launching Chromium
+kroger plan --list groceries.txt       # diet-check, match coupons, suggest unclipped IDs & routing
+kroger plan --offline milk chips       # offline plan using cached catalog + SQLite clip history
+```
+
+## Scheduled Automation (Cron Example)
+
+```cron
+# Clip new Weekly Digital Deals every Wednesday morning
+0 9 * * 3 kroger --json clip-coupons --include-cashback >> ~/.local/share/kroger-cli/cron.log 2>&1
+
+# Clip Friday 4x fuel-point multipliers and check expiring points
+0 9 * * 5 kroger --json clip-coupons >> ~/.local/share/kroger-cli/cron.log 2>&1
+5 9 * * 5 kroger --json rewards --warn-days 7 >> ~/.local/share/kroger-cli/cron.log 2>&1
+```
+
+## Development
 
 ```bash
 uv sync --dev
@@ -109,35 +150,16 @@ uv run pytest
 uv run ruff check .
 ```
 
-Screenshots
------------
+## Screenshots
 
-### Main Interface
+| Main Interface | Digital Coupons |
+| --- | --- |
+| ![Kroger CLI Screenshot](images/Home-Screen-Screenshot.png) | ![Clip Digital Coupons](images/Clip-Digital-Coupons.png) |
 
-![Kroger CLI Screenshot](images/Home-Screen-Screenshot.png)
+| Fuel Points Balance | Purchases Summary |
+| --- | --- |
+| ![Fuel Points Balance](images/Fuel-Points-Balance.png) | ![Purchases Summary](images/Purchases-Summary.gif) |
 
-### Clip Digital Coupons
+## License
 
-![Clip all Kroger's Digital Coupons](images/Clip-Digital-Coupons.png)
-
-### Purchases Summary
-
-![Display Purchases Summary](images/Purchases-Summary.gif)
-
-### Fuel Points Balance
-
-![Fuel Points Balance](images/Fuel-Points-Balance.png)
-
-### Receipt Survey Link
-
-`kroger survey` reads the Entry ID, date and time from your latest receipt and prints the pre-filled survey link. Nothing is submitted on your behalf; run `kroger survey --mark-done <entry-id>` when you finish it, and `kroger survey --list` to see tracked surveys.
-
-Side Notes
-----------
-
-The initial plan was to use plain HTTP (and `requests` package), however I couldn't sign in to the Kroger's website using it. Possibly had to do with csrf token validation and/or JavaScript-based protection. Because of that the CLI drives a real browser with Playwright.
-
-### TODO
-
-* Purchased items (receipt data) Excel export, which could be useful for budgeting/categorization/filtering
-* Notification on when certain items go on sale
+MIT — originally created by [Nikolay Shmakov](https://github.com/Shmakov/kroger-cli) and modernized with Playwright, dietary filtering, rewards optimization, and local history tracking.
