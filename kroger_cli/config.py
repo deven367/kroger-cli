@@ -6,6 +6,7 @@ import configparser
 import contextlib
 import io
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -139,6 +140,15 @@ def normalize_domain(domain: str) -> str:
     return value
 
 
+def normalize_location_id(location_id: str) -> str:
+    """Kroger store location id (8 alphanumerics, e.g. ``01400943``) or raise :class:`ConfigError`."""
+    value = (location_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{8}", value):
+        raise ConfigError(f"Invalid store location id {location_id!r}: expected 8 letters/digits "
+                          "(find yours with `kroger stores --zip ZIP`).")
+    return value
+
+
 # ----------------------------------------------------------------------- settings
 
 
@@ -163,6 +173,7 @@ class Settings:
             except (OSError, configparser.Error) as exc:
                 raise ConfigError(f"Could not read {self.path}: {exc}") from exc
         self._domain_override: str | None = None
+        self._location_override: str | None = None
 
     # -- domain ------------------------------------------------------------------
 
@@ -207,6 +218,41 @@ class Settings:
     def set_credentials(self, email: str, password: str) -> None:
         self.parser.set("main", "username", email)
         self.parser.set("main", "password", password)
+
+    def api_credentials(self) -> tuple[str | None, str | None]:
+        """Public Developer API ``(client_id, client_secret)``; env vars win over ``[api]`` in ``config.ini``.
+
+        Env values are never written to disk, and a stored secret is only paired with an env client id
+        when both name the same app.
+        """
+        cfg_id = self.parser.get("api", "client_id", fallback="") or None
+        cfg_secret = self.parser.get("api", "client_secret", fallback="") or None
+        env_id = os.environ.get("KROGER_CLIENT_ID") or None
+        env_secret = os.environ.get("KROGER_CLIENT_SECRET") or None
+        if env_id or env_secret:
+            if env_id and env_secret:
+                return env_id, env_secret
+            if env_id:
+                return env_id, cfg_secret if env_id == cfg_id else None
+            return None, env_secret
+        return cfg_id, cfg_secret
+
+    # -- store location ----------------------------------------------------------
+
+    @property
+    def location_id(self) -> str | None:
+        """Default store for prices: ``--location-id`` override, then ``KROGER_LOCATION_ID``, then config."""
+        value = (self._location_override or os.environ.get("KROGER_LOCATION_ID")
+                 or self.parser.get("main", "location_id", fallback=""))
+        return normalize_location_id(value) if value else None
+
+    def set_location_id(self, location_id: str, persist: bool = True) -> str:
+        value = normalize_location_id(location_id)
+        if persist:
+            self.parser.set("main", "location_id", value)
+        else:
+            self._location_override = value
+        return value
 
     # -- persistence -------------------------------------------------------------
 

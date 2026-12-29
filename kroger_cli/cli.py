@@ -23,9 +23,10 @@ from kroger_cli import helper, rewards
 from kroger_cli.api import COUPON_CACHE_TTL, KrogerAPI
 from kroger_cli.config import Settings
 from kroger_cli.coupons import Coupon, CouponCatalog, PlannedCoupon, load_shopping_list, parse_ids, select_coupons
-from kroger_cli.diet import DietConfig, load_diet_config
-from kroger_cli.errors import KrogerAPIError, KrogerError, StoreError
+from kroger_cli.diet import DietConfig, classify_item, load_diet_config
+from kroger_cli.errors import ConfigError, KrogerAPIError, KrogerError, StoreError
 from kroger_cli.planner import plan_shopping_list
+from kroger_cli.public_api import KrogerPublicAPI, Product
 from kroger_cli.store import KrogerStore
 
 
@@ -45,6 +46,7 @@ class KrogerCLI:
         self.console = Console(stderr=json_output)
         self.api = KrogerAPI(self, headless=headless, no_cache=no_cache)
         self._store: KrogerStore | None = None
+        self._public_api: KrogerPublicAPI | None = None
 
     # ------------------------------------------------------------- accessors
 
@@ -65,6 +67,13 @@ class KrogerCLI:
         if self._store is None:
             self._store = KrogerStore()
         return self._store
+
+    @property
+    def public_api(self) -> KrogerPublicAPI:
+        """Official Public Developer API client (OAuth2 client credentials; no browser)."""
+        if self._public_api is None:
+            self._public_api = KrogerPublicAPI(*self.settings.api_credentials())
+        return self._public_api
 
     @property
     def account_key(self) -> str:
@@ -458,6 +467,87 @@ class KrogerCLI:
             "total": total,
         }
 
+    # -------------------------------------------------------- public API
+
+    def option_stores(self, *, zip_code: str | None = None, chain: str | None = None, radius: int = 10,
+                      limit: int = 10, set_default: str | None = None) -> dict:
+        """Find nearby stores (Public API) and/or save the default ``location_id`` (offline)."""
+        if not (zip_code or set_default):
+            raise KrogerError("Pass --zip ZIP to search for stores, or --set-default LOCATION_ID.")
+        if set_default:
+            self.settings.set_location_id(set_default)
+            self.settings.save()
+            self.show(f"Default store location set to [bold]{escape(set_default.strip())}[/bold].")
+        stores = self.public_api.search_locations(zip_code=zip_code, chain=chain, radius_miles=radius,
+                                                  limit=limit) if zip_code else []
+        default = self.settings.location_id
+        if zip_code:
+            table = Table("Location ID", "Chain", "Name", "Address", "Phone", title=f"Stores near {zip_code}")
+            for s in stores:
+                mark = " [green](default)[/green]" if s.location_id == default else ""
+                table.add_row(escape(s.location_id) + mark, escape(s.chain), escape(s.name),
+                              escape(f"{s.address}, {s.city}, {s.state} {s.zip_code}"), escape(s.phone))
+            self.show(table)
+            if stores and not default:
+                self.show("Save one with: kroger stores --set-default LOCATION_ID")
+        return {"ok": True, "location_id": default, "default_set": bool(set_default),
+                "stores": [s.to_dict() for s in stores]}
+
+    def _location(self, location_id: str | None) -> str:
+        if location_id:
+            return self.settings.set_location_id(location_id, persist=False)
+        if not self.settings.location_id:
+            raise ConfigError("No store selected: pass --location-id, set KROGER_LOCATION_ID, or run "
+                              "`kroger stores --zip ZIP --set-default LOCATION_ID`.")
+        return self.settings.location_id
+
+    @staticmethod
+    def _money(cents: int | None) -> str:
+        return f"${cents / 100:.2f}" if cents is not None else "-"
+
+    def option_price(self, query: str, *, location_id: str | None = None, brand: str | None = None,
+                     diet: str | None = None, diet_file=None, limit: int = 10) -> dict:
+        """Local regular/promo prices, aisles and stock for ``query`` (Public API), with diet verdicts."""
+        location = self._location(location_id)
+        diet_config = self._diet_config(diet, diet_file, False)
+        products = self.public_api.search_products(query, location_id=location, brand=brand, limit=limit)
+        rows = [(p, classify_item(p.description, "", p.brand, p.categories, config=diet_config)) for p in products]
+        table = Table("Product", "Size", "Regular", "Promo", "Save", "Aisle", "Stock", "Diet",
+                      title=f"Prices for {query!r} at store {location}")
+        colours = {"allow": "green", "review": "yellow", "deny": "red"}
+        for p, v in rows:
+            table.add_row(escape(p.description), escape(p.size), self._money(p.regular_cents),
+                          self._money(p.promo_cents) if p.on_sale else "-", self._money(p.savings_cents),
+                          escape(", ".join(p.aisles) or "-"), escape(p.stock_level or "-"),
+                          f"[{colours[v.status]}]{v.status}[/{colours[v.status]}]")
+        self.show(table)
+        return {"ok": True, "query": query, "location_id": location, "diet": diet_config.to_dict(),
+                "products": [{**p.to_dict(), "diet": v.to_dict()} for p, v in rows],
+                "counts": {"total": len(rows), "on_sale": sum(p.on_sale for p, _ in rows),
+                           **{s: sum(v.status == s for _, v in rows) for s in colours}}}
+
+    def _price_lookup(self, location: str, diet_config: DietConfig, include_review: bool):
+        """Per-item lookup for the planner: best diet-compatible priced product, preferring one on sale."""
+        ok = {"allow", "review"} if include_review else {"allow"}
+
+        def lookup(item: str) -> dict | None:
+            query = " ".join(item.split())
+            if len(query) < 3:
+                return None
+            try:
+                found = self.public_api.search_products(query, location_id=location, limit=5)
+            except KrogerAPIError as exc:
+                self.status(f"[yellow]Warning: price lookup failed for {query!r}: {exc}[/yellow]")
+                return None
+            products: list[Product] = [
+                p for p in found
+                if p.regular_cents is not None or p.promo_cents is not None
+                if classify_item(p.description, "", p.brand, p.categories, config=diet_config).status in ok]
+            best = min(products, key=lambda p: not p.on_sale, default=None)  # stable: relevance order otherwise
+            return best.price_summary() if best else None
+
+        return lookup
+
     # ---------------------------------------------------------------- planner
 
     def _offline_catalog(self, include_cashback: bool) -> tuple[CouponCatalog, str, float | None]:
@@ -488,12 +578,17 @@ class KrogerCLI:
 
     def option_plan(self, items=(), *, list_file=None, offline: bool = False, diet: str | None = None,
                     diet_file=None, include_review: bool = False, include_cashback: bool = False,
-                    credit: bool = True, dashpass_min_cents: int = 1200) -> dict:
+                    credit: bool = True, dashpass_min_cents: int = 1200, prices: bool = False) -> dict:
         """Route a shopping list to in-store Kroger (with coupons) or a DoorDash credit order."""
         wanted = [i for i in items if i and i.strip()] + (load_shopping_list(list_file) if list_file else [])
         if not wanted:
             raise KrogerError("No items to plan; pass them as arguments or with --list FILE.")
         diet_config = self._diet_config(diet, diet_file, include_review)
+        lookup = None
+        if prices:  # fail fast on a missing store or bad credentials, before any browser work
+            location = self._location(None)
+            self.public_api._get_token()
+            lookup = self._price_lookup(location, diet_config, include_review or diet_config.include_review)
         fetched = time.time()
         if offline:
             catalog, source, fetched = self._offline_catalog(include_cashback)
@@ -506,18 +601,21 @@ class KrogerCLI:
         command += ["--include-review"] if include_review else []
         plan = plan_shopping_list(wanted, catalog=catalog, diet_config=diet_config, include_review=include_review,
                                   credit_available=credit, dashpass_min_cents=dashpass_min_cents,
-                                  include_cashback=include_cashback, clip_command=command)
+                                  include_cashback=include_cashback, price_lookup=lookup, clip_command=command)
         stale = source != "live" and (fetched is None or time.time() - fetched > COUPON_CACHE_TTL)
         fetched_iso = (datetime.datetime.fromtimestamp(fetched, datetime.timezone.utc).isoformat(timespec="seconds")
                        if fetched else None)
 
-        table = Table("Item", "Route", "Diet", "Why", "Coupons",
+        table = Table("Item", "Route", "Diet", "Why", "Coupons", *(["Price"] if prices else []),
                       title=f"Shopping plan ({diet_config.profile}, coupons: {source})")
         colours = {"in_store": "green", "doordash_credit_candidate": "cyan", "blocked_diet": "red"}
         for item in plan.items:
             coupons = ", ".join(f"{m.coupon_id}{'' if m.clipped else ' (clip)'}" for m in item.matches[:3]) or "-"
             route = f"[{colours[item.route]}]{item.route.replace('_', ' ')}[/{colours[item.route]}]"
-            table.add_row(escape(item.item), route, item.verdict.status, escape(item.reason), escape(coupons))
+            price = item.in_store_price or {}
+            price_cell = [self._money(price.get("promo_cents") if price.get("on_sale") else price.get("regular_cents"))]
+            table.add_row(escape(item.item), route, item.verdict.status, escape(item.reason), escape(coupons),
+                          *(price_cell if prices else []))
         self.show(table)
         if offline and source == "none":
             self.show("[yellow]No cached coupons or clip history yet; run `kroger offers` online to fill the "
@@ -528,4 +626,5 @@ class KrogerCLI:
         for note in plan.guidance:
             self.show(f"- {escape(note)}", soft_wrap=True)
         return {"ok": True, "offline": offline, "catalog_source": source, "catalog_fetched_at": fetched_iso,
-                "catalog_stale": stale, "diet": diet_config.to_dict(), **plan.to_dict()}
+                "catalog_stale": stale, "prices_location_id": self.settings.location_id if prices else None,
+                "diet": diet_config.to_dict(), **plan.to_dict()}
