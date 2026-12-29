@@ -47,16 +47,10 @@ def process_purchases_summary(purchases):
     skipped), sums use :class:`~decimal.Decimal`, and the returned totals are
     floats rounded to cents.
     """
-    dated = []
-    for purchase in purchases or []:
-        if not isinstance(purchase, dict):
-            continue
-        when = purchase.get('transactionTime')
-        if isinstance(when, str) and len(when) >= 4 and when[:4].isdigit():
-            dated.append(purchase)
+    dated = sorted((p for p in purchases or [] if isinstance(p, dict) and isinstance(p.get('transactionTime'), str)
+                    and re.match(r'\d{4}', p['transactionTime'])), key=lambda p: p['transactionTime'])
     if not dated:
         return None
-    dated.sort(key=lambda p: p['transactionTime'])
 
     def bucket():
         return {'total': Decimal('0'), 'total_savings': Decimal('0'), 'store_visits': 0}
@@ -66,13 +60,12 @@ def process_purchases_summary(purchases):
     for purchase in dated:
         year = years.setdefault(int(purchase['transactionTime'][:4]), bucket())
         amount = _to_decimal(purchase.get('total'))
-        if amount is not None:
-            for agg in (year, total):
+        savings = _to_decimal(purchase.get('totalSavings'))
+        for agg in (year, total):
+            if amount is not None:
                 agg['total'] += amount
                 agg['store_visits'] += 1
-        savings = _to_decimal(purchase.get('totalSavings'))
-        if savings is not None:
-            for agg in (year, total):
+            if savings is not None:
                 agg['total_savings'] += savings
 
     def finish(agg):

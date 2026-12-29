@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import datetime
 import hashlib
@@ -28,20 +29,6 @@ from kroger_cli.coupons import (
 )
 from kroger_cli.errors import KrogerAPIError, KrogerAuthError, KrogerError, sanitize
 from kroger_cli.memoize import JsonCache, memoized
-
-__all__ = [
-    "ClipEndpoint",
-    "CouponCapture",
-    "KrogerAPI",
-    "KrogerAPIError",
-    "KrogerAuthError",
-    "KrogerError",
-    "build_clip_result",
-    "detect_browser_executable",
-    "extract_json_from_page_content",
-    "is_allowed_auth_host",
-    "is_signed_in_url",
-]
 
 BROWSER_CANDIDATES = (
     "/usr/bin/chromium",
@@ -264,12 +251,8 @@ def _json_ids(node: Any, path: tuple = ()):
 
 def _locations(fields, coupon_id: str) -> list | None:
     """Reject a batch or conflicting IDs instead of replaying unrelated coupons."""
-    paths = []
-    for path, value in fields:
-        if not _is_id(value, coupon_id):
-            return None
-        paths.append(path)
-    return paths
+    fields = list(fields)
+    return [path for path, _ in fields] if all(_is_id(value, coupon_id) for _, value in fields) else None
 
 
 def _pair_ids(pairs):
@@ -379,9 +362,6 @@ class CouponCapture:
         page.on("request", self.on_request)
         page.on("response", self.on_response)
 
-    def _same_site(self, url: str) -> bool:
-        return _same_site(url, self.domain)
-
     @staticmethod
     def _is_clip_call(method: str, url: str) -> bool:
         return method.upper() in ("POST", "PUT", "PATCH") and bool(CLIP_URL_RE.search(url)) \
@@ -390,7 +370,7 @@ class CouponCapture:
     def on_request(self, request) -> None:
         try:
             method, url = request.method, request.url
-            if self._same_site(url) and self._is_clip_call(method, url):
+            if _same_site(url, self.domain) and self._is_clip_call(method, url):
                 self.clip_requests.append({"url": url, "method": method, "headers": dict(request.headers or {}),
                                            "body": request.post_data})
         except Exception:  # noqa: BLE001,S110 - a listener must never break the page
@@ -399,7 +379,7 @@ class CouponCapture:
     def on_response(self, response) -> None:
         try:
             url = response.url
-            if not self._same_site(url):
+            if not _same_site(url, self.domain):
                 return
             request = response.request
             content_type = (response.headers or {}).get("content-type", "")
@@ -440,12 +420,12 @@ class CouponCapture:
         if self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
-    def catalog(self, *, cash_back: bool | None = None) -> CouponCatalog:
+    def catalog(self, *, cash_back: bool | None = None, start: int = 0) -> CouponCatalog:
+        """Coupons from the payloads captured since index ``start`` (optionally one offer kind only)."""
         catalog = CouponCatalog()
-        for _url, data, is_cash_back in self.payloads:
-            if cash_back is not None and is_cash_back != cash_back:
-                continue
-            catalog = catalog.merge(parse_coupons_payload(data, cash_back=is_cash_back))
+        for _url, data, is_cash_back in self.payloads[start:]:
+            if cash_back is None or is_cash_back == cash_back:
+                catalog = catalog.merge(parse_coupons_payload(data, cash_back=is_cash_back))
         catalog.clip_endpoints = [e.describe() for e in self.endpoints.values()]
         return catalog
 
@@ -467,11 +447,14 @@ class CouponCapture:
         return None
 
 
+def _is_json_2xx(status: Any, redirected: Any, content_type: Any) -> bool:
+    return (isinstance(status, int) and 200 <= status < 300 and not redirected
+            and "json" in str(content_type or "").lower())
+
+
 def response_verified(record: dict) -> bool:
     """An observed clip response counts only if it was a non-redirected 2xx JSON response."""
-    status = record.get("status")
-    return (isinstance(status, int) and 200 <= status < 300 and not record.get("redirected")
-            and "json" in str(record.get("content_type") or "").lower())
+    return _is_json_2xx(record.get("status"), record.get("redirected"), record.get("content_type"))
 
 
 FAILURE_STATUSES = {"error", "failed", "failure", "fail", "rejected", "denied", "limit_reached"}
@@ -496,13 +479,9 @@ def fetch_succeeded(result: Any) -> bool:
     """
     if not isinstance(result, dict) or not result.get("ok") or result.get("redirected") is not False:
         return False
-    status = result.get("status")
-    if not isinstance(status, int) or isinstance(status, bool) or not 200 <= status < 300:
-        return False
-    if "json" not in str(result.get("contentType") or "").lower():
-        return False
     data = result.get("data")
-    return data is not None and not _payload_failed(data)
+    return (_is_json_2xx(result.get("status"), False, result.get("contentType"))
+            and data is not None and not _payload_failed(data))
 
 
 def payload_verdict(data: Any, coupon_id: str) -> str:
@@ -569,6 +548,20 @@ UNVERIFIED_ACCOUNT = "default"  # scope used before any account is configured or
 LAST_CATALOG_TTL = 90 * 86400  # the last known coupon catalog outlives the 15-minute live cache for offline plans
 
 
+def _read_json(path: Path) -> Any:
+    """Parsed JSON file contents, or ``None`` if it is missing or unreadable."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _live_cookies(cookies: list[dict]) -> list[dict]:
+    """Cookies that have not expired (session cookies have no positive expiry)."""
+    now = time.time()
+    return [c for c in cookies if not (isinstance(c.get("expires"), (int, float)) and 0 < c["expires"] < now)]
+
+
 def account_key_for(email: str) -> str:
     return hashlib.sha256(email.strip().lower().encode()).hexdigest()[:16]
 
@@ -621,10 +614,7 @@ class KrogerAPI:
 
     def bound_account(self) -> str | None:
         """Account key the saved session for this store was last verified as."""
-        try:
-            data = json.loads(cfg.identity_file(self.domain).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+        data = _read_json(cfg.identity_file(self.domain))
         key = data.get("account_key") if isinstance(data, dict) else None
         return key if isinstance(key, str) and key else None
 
@@ -744,8 +734,7 @@ class KrogerAPI:
         path = cfg.storage_state_file(self.domain)
         state = self._read_storage_state()
         cookies = self._domain_cookies(state) if state else []
-        now = time.time()
-        live = [c for c in cookies if not (isinstance(c.get("expires"), (int, float)) and 0 < c["expires"] < now)]
+        live = _live_cookies(cookies)
         expiries = [c["expires"] for c in live if isinstance(c.get("expires"), (int, float)) and c["expires"] > 0]
         email, password = self.cli.credentials()
         bound = self.bound_account()
@@ -787,19 +776,12 @@ class KrogerAPI:
     # ----------------------------------------------------------- storage state
 
     def _read_storage_state(self) -> dict | None:
-        try:
-            state = json.loads(cfg.storage_state_file(self.domain).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+        state = _read_json(cfg.storage_state_file(self.domain))
         return state if isinstance(state, dict) and isinstance(state.get("cookies"), list) else None
 
     def _domain_cookies(self, state: dict) -> list[dict]:
-        out = []
-        for cookie in state.get("cookies", []):
-            if isinstance(cookie, dict) and _same_site("https://" + str(cookie.get("domain", "")).lstrip("."),
-                                                       self.domain):
-                out.append(cookie)
-        return out
+        return [c for c in state.get("cookies", [])
+                if isinstance(c, dict) and _same_site("https://" + str(c.get("domain", "")).lstrip("."), self.domain)]
 
     async def _load_storage_state(self) -> int:
         state = self._read_storage_state()
@@ -808,11 +790,7 @@ class KrogerAPI:
         if self.bound_account() is None:
             # A newly imported session must not inherit the previous account's cookies.
             await self.context.clear_cookies()
-        now = time.time()
-        cookies = [
-            c for c in self._domain_cookies(state)
-            if not (isinstance(c.get("expires"), (int, float)) and 0 < c["expires"] < now)
-        ]
+        cookies = _live_cookies(self._domain_cookies(state))
         if cookies:
             try:
                 await self.context.add_cookies(cookies)
@@ -842,11 +820,8 @@ class KrogerAPI:
             "viewport": {"width": 1280, "height": 900},
             "ignore_default_args": ["--enable-automation"],
             "extra_http_headers": {"Accept-Language": "en-US,en;q=0.9"},
+            **{key: opts[key] for key in ("executable_path", "user_agent") if opts[key]},
         }
-        if opts["executable_path"]:
-            kwargs["executable_path"] = opts["executable_path"]
-        if opts["user_agent"]:
-            kwargs["user_agent"] = opts["user_agent"]
         try:
             self._pw = await async_playwright().start()
             self.context = await self._pw.chromium.launch_persistent_context(opts["user_data_dir"], **kwargs)
@@ -857,20 +832,15 @@ class KrogerAPI:
 
     @staticmethod
     def _is_browser_error(exc: BaseException) -> bool:
-        if isinstance(exc, TimeoutError):
-            return True
-        return type(exc).__module__.startswith("playwright.")
+        return isinstance(exc, TimeoutError) or type(exc).__module__.startswith("playwright.")
 
     async def destroy(self) -> None:
         page, context, pw = self.page, self.context, self._pw
         self.page = self.context = self._pw = None
         for closer in (getattr(page, "close", None), getattr(context, "close", None), getattr(pw, "stop", None)):
-            if closer is None:
-                continue
-            try:
-                await closer()
-            except Exception:  # noqa: BLE001,S110 - best-effort cleanup
-                pass
+            if closer is not None:
+                with contextlib.suppress(Exception):  # best-effort cleanup
+                    await closer()
 
     async def _guard(self, coro, error: type[KrogerError], what: str):
         """Await ``coro``; Playwright failures become ``error`` with a sanitized message (no call log, no secrets)."""
@@ -911,11 +881,7 @@ class KrogerAPI:
         await self.page.goto(self.url("/signin"), wait_until="domcontentloaded")
         # Let the /signin -> login.<domain> redirect start before polling.
         await self.page.wait_for_timeout(2000)
-        for _ in range(self.login_timeout_ms // self.poll_ms):
-            if is_signed_in_url(self.page.url, self.domain):
-                break
-            await self.page.wait_for_timeout(self.poll_ms)
-        else:
+        if not await self._wait_signed_in(self.login_timeout_ms):
             raise KrogerAuthError("Timed out waiting for the browser login to finish.")
         await self.page.wait_for_timeout(2000)  # let post-login cookies settle
         # An explicit login may switch accounts (unless credentials pin one): bind whoever signed in.
@@ -924,6 +890,13 @@ class KrogerAPI:
         await self._export_storage_state()
         self.cache.clear(self.domain)
         return {"ok": True, "domain": self.domain, "storage_state": str(cfg.storage_state_file(self.domain))}
+
+    async def _wait_signed_in(self, timeout_ms: int) -> bool:
+        for _ in range(timeout_ms // self.poll_ms):
+            if is_signed_in_url(self.page.url, self.domain):
+                return True
+            await self.page.wait_for_timeout(self.poll_ms)
+        return False
 
     async def _needs_sign_in(self) -> bool:
         """Poll until we are clearly signed in or clearly on the sign-in form."""
@@ -960,11 +933,8 @@ class KrogerAPI:
         if not is_allowed_auth_host(self.page.url, self.domain):
             raise KrogerAuthError(f"Refusing to submit credentials on unexpected host {_hostname(self.page.url)!r}.")
         await self.page.click("#continue")
-
-        for _ in range(self.sign_in_timeout_ms // self.poll_ms):
-            if is_signed_in_url(self.page.url, self.domain):
-                return
-            await self.page.wait_for_timeout(self.poll_ms)
+        if await self._wait_signed_in(self.sign_in_timeout_ms):
+            return
         raise KrogerAuthError(
             "Email/password sign-in did not complete: the credentials may be wrong, or Kroger showed "
             "an MFA/bot challenge that cannot be solved headlessly. Run `kroger login` on a machine "
@@ -1034,11 +1004,8 @@ class KrogerAPI:
         raise KrogerAuthError(f"Signed in, but the expected page did not load (missing: {', '.join(missing)}).")
 
     async def _get_page_json(self) -> Any:
-        try:
-            text = await self.page.evaluate("() => document.body.innerText")
-            return json.loads(text)
-        except Exception:  # noqa: BLE001,S110 - fall back to parsing the HTML
-            pass
+        with contextlib.suppress(Exception):  # fall back to parsing the HTML
+            return json.loads(await self.page.evaluate("() => document.body.innerText"))
         try:
             return extract_json_from_page_content(await self.page.content())
         except (ValueError, TypeError) as exc:
@@ -1092,6 +1059,9 @@ class KrogerAPI:
         if catalog.coupons:
             return catalog
         self.status("[italic]No coupon API responses seen; reading coupon cards from the page..[/italic]")
+        return await self._dom_catalog(cash_back)
+
+    async def _dom_catalog(self, cash_back: bool) -> CouponCatalog:
         rows = await self.page.evaluate(DOM_EXTRACT_JS, {"cashBack": cash_back})
         return coupons_from_dom(rows if isinstance(rows, list) else [])
 
@@ -1217,12 +1187,9 @@ class KrogerAPI:
             await self.page.goto(self.url(CASHBACK_PATH if cash_back else COUPONS_PATH), wait_until="domcontentloaded")
             await self._scroll_feed(2)
             await capture.drain()
-            fresh = CouponCatalog()
-            for _url, data, is_cb in capture.payloads[start:]:
-                fresh = fresh.merge(parse_coupons_payload(data, cash_back=is_cb))
+            fresh = capture.catalog(start=start)
             if not fresh.coupons:
-                rows = await self.page.evaluate(DOM_EXTRACT_JS, {"cashBack": cash_back})
-                fresh = coupons_from_dom(rows if isinstance(rows, list) else [])
+                fresh = await self._dom_catalog(cash_back)
         except Exception:  # noqa: BLE001 - best effort: keep the outcome, fall back to response bodies
             fresh = None
         seen = {c.coupon_id: c.is_clipped for c in fresh.coupons} if fresh else {}
@@ -1240,11 +1207,9 @@ class KrogerAPI:
         """Open the newest receipt on `My Purchases`."""
         self.status("Loading `My Purchases` page (to read the survey Entry ID from your latest receipt)")
         # Optional overlay that blocks the `Order Details` link.
-        try:
+        with contextlib.suppress(Exception):  # the overlay may not exist
             await self.page.wait_for_selector(".ModalitySelectorDynamicTooltip--Overlay", timeout=5000)
             await self.page.click(".ModalitySelectorDynamicTooltip--Overlay")
-        except Exception:  # noqa: BLE001,S110 - overlay may not exist
-            pass
         try:
             await self.page.wait_for_selector(".PurchaseCard-top-view-details-button", timeout=10000)
             await self.page.click(".PurchaseCard-top-view-details-button a")

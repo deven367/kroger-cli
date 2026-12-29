@@ -27,7 +27,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -69,7 +69,7 @@ class DietVerdict:
     matched_rule: str | None = None
 
     def to_dict(self) -> dict:
-        return {"status": self.status, "reason": self.reason, "matched_rule": self.matched_rule}
+        return asdict(self)
 
 
 # ------------------------------------------------------------------ text matching
@@ -204,6 +204,12 @@ def _user_hit(text: str, entries: Iterable[str]) -> str | None:
     return None
 
 
+def _rule(status: DietStatus, terms: _Terms, text: str, label: str, rule: str) -> DietVerdict | None:
+    """``DietVerdict(status, "<label> (<hit>)", "<rule>:<hit>")`` if ``terms`` occur in ``text``, else ``None``."""
+    hit = terms.find(text)
+    return DietVerdict(status, f"{label} ({hit})", f"{rule}:{hit}") if hit else None
+
+
 def classify_item(title: str, description: str = "", brand: str = "", categories: Iterable[str] = (),
                   departments: Iterable[str] = (), *, config: DietConfig | None = None) -> DietVerdict:
     """Classify one product/coupon for ``config.profile`` (default lacto-vegetarian)."""
@@ -231,9 +237,9 @@ def classify_item(title: str, description: str = "", brand: str = "", categories
     text = VEG_BROTH.sub(set_aside, PLANT_COMPONENT.sub(set_aside, text))
     full = f"{text}{dept}"
 
-    hit = VEGAN_QUALIFIERS.find(full)
-    if hit:
-        return DietVerdict("allow", f"explicitly plant-based ({hit})", f"plant-based:{hit}")
+    verdict = _rule("allow", VEGAN_QUALIFIERS, full, "explicitly plant-based", "plant-based")
+    if verdict:
+        return verdict
     hit = VEGETARIAN_QUALIFIERS.find(full)
     if hit:
         if profile == "vegan":
@@ -244,109 +250,75 @@ def classify_item(title: str, description: str = "", brand: str = "", categories
                 return DietVerdict("allow", f"explicitly vegetarian and egg-free ({hit}, {egg_free})",
                                    f"vegetarian-egg-free:{hit}")
             # "Vegetarian"/MorningStar/Quorn products often contain egg: never skip the egg checks.
-            verdict = _egg_deny(full)
-            if verdict:
-                return verdict
-            return DietVerdict("review", f"vegetarian but may contain egg ({hit})", f"review:vegetarian:{hit}")
+            return _egg_deny(full) or DietVerdict("review", f"vegetarian but may contain egg ({hit})",
+                                                  f"review:vegetarian:{hit}")
         return DietVerdict("allow", f"explicitly vegetarian ({hit})", f"vegetarian:{hit}")
 
     match = MEAT_BROTH.search(full)
     if match:
         return DietVerdict("deny", f"meat-based broth/stock ({match.group(0)})", f"meat-broth:{match.group(0)}")
-    hit = MEAT_DEPARTMENTS.find(dept)
-    if hit:
-        return DietVerdict("deny", f"meat/seafood department ({hit})", f"meat-department:{hit}")
-    hit = MEAT_KEYWORDS.find(text)
-    if hit:
-        return DietVerdict("deny", f"contains meat/poultry/seafood ({hit})", f"meat:{hit}")
-    for terms, label, rule in (
-        (HIDDEN_SEAFOOD, "often made with fish/anchovy", "hidden-seafood"),
-        (GELATIN, "usually contains gelatin", "gelatin"),
-        (ANIMAL_FAT, "animal fat", "animal-fat"),
-    ):
-        hit = terms.find(full)
-        if hit:
-            return DietVerdict("deny", f"{label} ({hit})", f"{rule}:{hit}")
-
-    hit = SAVOURY_PASTRY.find(full)
-    if hit:
-        return DietVerdict("review", f"savoury pastry that often contains meat ({hit})", f"review:{hit}")
-
-    if profile == "vegan":
-        verdict = _vegan_rules(full)
-        if verdict:
-            return verdict
-    else:
-        if profile == "lacto-vegetarian" and not EGG_FREE.find(full):
-            # Savoury egg products named in the title beat dessert words ("Egg & Cheese Croissant",
-            # "Quiche Pastry Bites"); "made with real eggs" in a cake's description does not.
-            verdict = _egg_deny(PLANT_COMPONENT.sub(" ", normalize(f"{title} {brand}")))
-            if verdict:
-                return verdict
-        hit = DESSERTS.find(full)
-        if hit:
-            return DietVerdict("allow", f"sweet baked good/dessert ({hit})", f"dessert:{hit}")
-        if profile == "lacto-vegetarian":
-            verdict = _egg_rules(full)
-            if verdict:
-                return verdict
-
-    hit = REVIEW_DISHES.find(CHILI_CONDIMENT.sub(" ", full))  # chili powder/sauce are not chili
-    if hit:
-        return DietVerdict("review", f"often hides meat, broth, lard or egg ({hit})", f"review:{hit}")
+    verdict = (
+        _rule("deny", MEAT_DEPARTMENTS, dept, "meat/seafood department", "meat-department")
+        or _rule("deny", MEAT_KEYWORDS, text, "contains meat/poultry/seafood", "meat")
+        or _rule("deny", HIDDEN_SEAFOOD, full, "often made with fish/anchovy", "hidden-seafood")
+        or _rule("deny", GELATIN, full, "usually contains gelatin", "gelatin")
+        or _rule("deny", ANIMAL_FAT, full, "animal fat", "animal-fat")
+        or _rule("review", SAVOURY_PASTRY, full, "savoury pastry that often contains meat", "review")
+        or _profile_rules(profile, title, brand, full)
+        # chili powder/sauce are not chili
+        or _rule("review", REVIEW_DISHES, CHILI_CONDIMENT.sub(" ", full), "often hides meat, broth, lard or egg",
+                 "review")
+    )
+    if verdict:
+        return verdict
     hit = GENERIC_BROTH.find(full)
     if hit:
         return DietVerdict("review", "broth of unknown origin", f"review:{hit}")
 
     if profile != "vegan":
-        hit = DAIRY.find(full)
-        if hit:
-            return DietVerdict("allow", f"dairy ({hit})", f"dairy:{hit}")
+        verdict = _rule("allow", DAIRY, full, "dairy", "dairy")
+        if verdict:
+            return verdict
     if components:
         return DietVerdict("allow", f"plant-based component ({components[0]})", f"plant-component:{components[0]}")
     return DietVerdict("allow", "no animal-derived ingredients detected", None)
+
+
+def _profile_rules(profile: str, title: str, brand: str, full: str) -> DietVerdict | None:
+    """Profile-specific egg/dairy/dessert rules (step 6 of the module docstring)."""
+    if profile == "vegan":
+        return _vegan_rules(full)
+    if profile == "lacto-vegetarian" and not EGG_FREE.find(full):
+        # Savoury egg products named in the title beat dessert words ("Egg & Cheese Croissant",
+        # "Quiche Pastry Bites"); "made with real eggs" in a cake's description does not.
+        verdict = _egg_deny(PLANT_COMPONENT.sub(" ", normalize(f"{title} {brand}")))
+        if verdict:
+            return verdict
+    return (_rule("allow", DESSERTS, full, "sweet baked good/dessert", "dessert")
+            or (_egg_rules(full) if profile == "lacto-vegetarian" else None))
 
 
 def _egg_deny(text: str) -> DietVerdict | None:
     """Egg dishes and shell eggs (``deny``), unless the text says egg-free."""
     if EGG_FREE.find(text):
         return None
-    hit = EGG_DISHES.find(text)
-    if hit:
-        return DietVerdict("deny", f"contains egg ({hit})", f"egg:{hit}")
-    hit = SHELL_EGGS.find(text)
-    if hit:
-        return DietVerdict("deny", f"eggs ({hit})", f"shell-eggs:{hit}")
-    return None
+    return (_rule("deny", EGG_DISHES, text, "contains egg", "egg")
+            or _rule("deny", SHELL_EGGS, text, "eggs", "shell-eggs"))
 
 
 def _egg_rules(text: str) -> DietVerdict | None:
     if EGG_FREE.find(text):
         return None
-    verdict = _egg_deny(text)
-    if verdict:
-        return verdict
-    hit = BARE_EGG.find(text) or EGG_REVIEW.find(text)
-    if hit:
-        return DietVerdict("review", f"may contain egg ({hit})", f"review:{hit}")
-    return None
+    return (_egg_deny(text)
+            or _rule("review", BARE_EGG, text, "may contain egg", "review")
+            or _rule("review", EGG_REVIEW, text, "may contain egg", "review"))
 
 
 def _vegan_rules(text: str) -> DietVerdict | None:
-    verdict = _egg_rules(text)
-    if verdict:
-        return verdict
-    plant_stripped = NON_DAIRY_PHRASES.sub(" ", text)
-    hit = DAIRY.find(plant_stripped)
-    if hit:
-        return DietVerdict("deny", f"dairy ({hit})", f"dairy:{hit}")
-    hit = VEGAN_EXTRA.find(text)
-    if hit:
-        return DietVerdict("deny", f"animal-derived ({hit})", f"animal-derived:{hit}")
-    hit = DESSERTS.find(text)
-    if hit:
-        return DietVerdict("review", f"baked goods usually contain egg/dairy ({hit})", f"review:{hit}")
-    return None
+    return (_egg_rules(text)
+            or _rule("deny", DAIRY, NON_DAIRY_PHRASES.sub(" ", text), "dairy", "dairy")
+            or _rule("deny", VEGAN_EXTRA, text, "animal-derived", "animal-derived")
+            or _rule("review", DESSERTS, text, "baked goods usually contain egg/dairy", "review"))
 
 
 # ----------------------------------------------------------------- configuration

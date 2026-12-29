@@ -102,22 +102,18 @@ class JsonCache:
         """Drop every entry (or only those for ``domain``); return how many."""
         with self._locked():
             entries = self._load()
-            if domain is None:
-                removed = len(entries)
-                entries = {}
-            else:
-                keep = {}
-                for k, v in entries.items():
-                    try:
-                        parts = json.loads(k)
-                    except ValueError:
-                        continue
-                    if not (isinstance(parts, list) and parts and parts[0] == domain):
-                        keep[k] = v
-                removed = len(entries) - len(keep)
-                entries = keep
-            self._write(entries)
-        return removed
+            keep = {} if domain is None else {k: v for k, v in entries.items() if not self._in_domain(k, domain)}
+            self._write(keep)
+        return len(entries) - len(keep)
+
+    @staticmethod
+    def _in_domain(key: str, domain: str) -> bool:
+        """Whether a cache key belongs to ``domain`` (unreadable keys are dropped too)."""
+        try:
+            parts = json.loads(key)
+        except ValueError:
+            return True
+        return isinstance(parts, list) and bool(parts) and parts[0] == domain
 
 
 def memoized(func=None, *, ttl: float = DEFAULT_TTL_SECONDS):

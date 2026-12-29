@@ -179,14 +179,10 @@ class KrogerCLI:
     def option_survey(self, *, mark_done: str | None = None, list_only: bool = False) -> dict:
         """Honest survey helper: hands you the pre-filled link and tracks which Entry IDs you finished."""
         domain = self.domain
-        if list_only or mark_done:
-            account = self.account_key
         if list_only:
-            surveys = self.store.list_surveys(domain, account)
+            surveys = self.store.list_surveys(domain, self.account_key)
             if surveys:
-                table = Table(title="Tracked receipt surveys")
-                for column in ("Entry ID", "Receipt date", "Status", "Completed"):
-                    table.add_column(column)
+                table = Table("Entry ID", "Receipt date", "Status", "Completed", title="Tracked receipt surveys")
                 for row in surveys:
                     table.add_row(escape(row["entry_id"]), row["receipt_date"] or "-", row["status"],
                                   (row["completed_at"] or "-")[:10])
@@ -196,7 +192,7 @@ class KrogerCLI:
             return {"ok": True, "count": len(surveys), "surveys": surveys}
 
         if mark_done:
-            entry_id = mark_done.strip()
+            account, entry_id = self.account_key, mark_done.strip()
             was_tracked = self.store.get_survey(domain, account, entry_id) is not None
             row = self.store.mark_survey_completed(domain, account, entry_id)
             self.show(f"[bold]Marked survey {escape(entry_id)} as completed.[/bold]")
@@ -291,9 +287,8 @@ class KrogerCLI:
         if not report.buckets:
             raise KrogerAPIError("The points summary contained no points programs.")
 
-        table = Table(title=f"Fuel points (as of {report.as_of}, fetched {captured_at[:16]})")
-        for column in ("Program", "Points", "Earned", "Expires", "Days left", "Grocery value", "Fuel value"):
-            table.add_column(column)
+        table = Table("Program", "Points", "Earned", "Expires", "Days left", "Grocery value", "Fuel value",
+                      title=f"Fuel points (as of {report.as_of}, fetched {captured_at[:16]})")
         for b in report.buckets:
             days = f"[bold red]{b.days_until_expiry}[/bold red]" if b.expiring_soon else str(b.days_until_expiry)
             table.add_row(escape(b.program_name), f"{b.points:,}", b.earning_month, b.expires_on, days,
@@ -370,13 +365,10 @@ class KrogerCLI:
             rows = rows[:limit]
 
         self.show(self._offer_table(f"Coupons ranked for {diet_config.profile}", rows))
-        hidden = []
-        if plan.skipped_diet:
-            hidden.append(f"{len(plan.skipped_diet)} not {diet_config.profile}")
-        if plan.skipped_review:
-            hidden.append(f"{len(plan.skipped_review)} uncertain (--include-review)")
-        if plan.skipped_cashback:
-            hidden.append(f"{len(plan.skipped_cashback)} Cash Back (--include-cashback)")
+        hidden = [f"{len(bucket)} {label}" for bucket, label in (
+            (plan.skipped_diet, f"not {diet_config.profile}"),
+            (plan.skipped_review, "uncertain (--include-review)"),
+            (plan.skipped_cashback, "Cash Back (--include-cashback)")) if bucket]
         self.show(f"{len(rows)} shown; clip cap {plan.effective_cap}, {plan.already_clipped} already clipped, "
                   f"{plan.remaining_slots} slots left" + (f"; hidden: {', '.join(hidden)}" if hidden else ""))
         return {
@@ -451,9 +443,8 @@ class KrogerCLI:
         last = data["last_purchase"]["transactionTime"][:10]
         total = data["total"]
 
-        table = Table(title=f"Purchases Summary ({first} to {last})")
-        for column in ("Year", "Store Visits", "Dollars Spent", "Dollars Saved"):
-            table.add_column(column)
+        table = Table("Year", "Store Visits", "Dollars Spent", "Dollars Saved",
+                      title=f"Purchases Summary ({first} to {last})")
         for year, agg in data["years"].items():
             table.add_row(str(year), str(agg["store_visits"]), f"${agg['total']:.2f}", f"${agg['total_savings']:.2f}")
         table.add_row("Total", str(total["store_visits"]), f"${total['total']:.2f}", f"${total['total_savings']:.2f}")
@@ -520,9 +511,8 @@ class KrogerCLI:
         fetched_iso = (datetime.datetime.fromtimestamp(fetched, datetime.timezone.utc).isoformat(timespec="seconds")
                        if fetched else None)
 
-        table = Table(title=f"Shopping plan ({diet_config.profile}, coupons: {source})")
-        for column in ("Item", "Route", "Diet", "Why", "Coupons"):
-            table.add_column(column)
+        table = Table("Item", "Route", "Diet", "Why", "Coupons",
+                      title=f"Shopping plan ({diet_config.profile}, coupons: {source})")
         colours = {"in_store": "green", "doordash_credit_candidate": "cyan", "blocked_diet": "red"}
         for item in plan.items:
             coupons = ", ".join(f"{m.coupon_id}{'' if m.clipped else ' (clip)'}" for m in item.matches[:3]) or "-"

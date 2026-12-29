@@ -132,12 +132,7 @@ def write_private_file(path: Path, text: str, mode: int = FILE_MODE) -> None:
 
 def normalize_domain(domain: str) -> str:
     """Return the canonical store domain or raise :class:`ConfigError`."""
-    value = (domain or "").strip().lower().rstrip(".")
-    if value.startswith("https://"):
-        value = value[len("https://"):]
-    if value.startswith("www."):
-        value = value[len("www."):]
-    value = value.rstrip("/")
+    value = (domain or "").strip().lower().rstrip(".").removeprefix("https://").removeprefix("www.").rstrip("/")
     if value not in KNOWN_DOMAINS:
         known = ", ".join(sorted(KNOWN_DOMAINS))
         raise ConfigError(f"Unknown store domain {domain!r}. Expected one of: {known}")

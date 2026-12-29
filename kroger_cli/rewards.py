@@ -76,20 +76,20 @@ def _parse_date(value: Any) -> datetime.date | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    match = re.match(r"(\d{4})-(\d{1,2})(?:-(\d{1,2}))?", text)
-    if match:
-        try:
-            return datetime.date(int(match[1]), int(match[2]), int(match[3] or 1))
-        except ValueError:
-            return None
-    match = re.match(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\b", text)
-    if match:
-        year = int(match[3]) + (2000 if len(match[3]) == 2 else 0)
-        try:
-            return datetime.date(year, int(match[1]), int(match[2]))
-        except ValueError:
-            return None
-    return None
+    if match := re.match(r"(\d{4})-(\d{1,2})(?:-(\d{1,2}))?", text):
+        year, month, day = int(match[1]), int(match[2]), int(match[3] or 1)
+    elif match := re.match(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\b", text):
+        year, month, day = int(match[3]) + (2000 if len(match[3]) == 2 else 0), int(match[1]), int(match[2])
+    else:
+        return None
+    try:
+        return datetime.date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _first_date(nodes: tuple, keys: tuple) -> datetime.date | None:
+    return next(filter(None, (_parse_date(_first(node, keys)) for node in nodes)), None)
 
 
 def month_from_name(name: str, today: datetime.date) -> datetime.date | None:
@@ -203,24 +203,14 @@ def parse_points_buckets(raw_balance: Any, *, tank_gallons: float = 10.0, warn_d
         if points is None or description.strip().startswith("$") or not POINTS_WORD_RE.search(f"{name} {description}"):
             continue  # not a points program (e.g. a dollar savings tally)
 
-        expires = None
-        for node in (balance, display, item):
-            expires = _parse_date(_first(node, EXPIRY_KEYS))
-            if expires:
-                break
-        earning = None
-        for node in (balance, display, item):
-            earning = _parse_date(_first(node, EARNING_KEYS))
-            if earning:
-                earning = earning.replace(day=1)
-                break
-        if earning is None and expires is None:
-            earning = month_from_name(name, anchor)
-        if earning is None and expires is not None:
-            prev = expires.replace(day=1) - datetime.timedelta(days=1)
-            earning = prev.replace(day=1)
-        if earning is None:
-            earning = anchor.replace(day=1)
+        expires = _first_date((balance, display, item), EXPIRY_KEYS)
+        earning = _first_date((balance, display, item), EARNING_KEYS)
+        if earning is not None:
+            earning = earning.replace(day=1)
+        elif expires is not None:  # the month before the expiry month
+            earning = (expires.replace(day=1) - datetime.timedelta(days=1)).replace(day=1)
+        else:
+            earning = month_from_name(name, anchor) or anchor.replace(day=1)
         if expires is None:
             expires = expiry_for_earning_month(earning)
 
@@ -264,13 +254,13 @@ def points_records(raw_balance: Any, *, today: datetime.date | None = None) -> l
 
 def recommend(tank_gallons: float) -> tuple[str, str]:
     fuel_per_block = FUEL_CENTS_PER_GALLON_PER_BLOCK * min(max(tank_gallons, 0.0), FUEL_MAX_GALLONS)
+    comparison = (f"A {tank_gallons:g}-gallon fill-up makes 100 points worth {fuel_per_block:.0f}¢ at the pump vs "
+                  "$1.00 off groceries")
     if tank_gallons < BREAK_EVEN_GALLONS:
-        return "grocery", (f"A {tank_gallons:g}-gallon fill-up makes 100 points worth {fuel_per_block:.0f}¢ at the "
-                           f"pump vs $1.00 off groceries; fuel only wins above {BREAK_EVEN_GALLONS:g} gallons.")
+        return "grocery", f"{comparison}; fuel only wins above {BREAK_EVEN_GALLONS:g} gallons."
     if tank_gallons > BREAK_EVEN_GALLONS:
-        return "fuel", (f"A {tank_gallons:g}-gallon fill-up makes 100 points worth {fuel_per_block:.0f}¢ at the "
-                        f"pump vs $1.00 off groceries (break-even is {BREAK_EVEN_GALLONS:g} gallons; the fuel "
-                        f"discount stops growing at {FUEL_MAX_GALLONS:g} gallons).")
+        return "fuel", (f"{comparison} (break-even is {BREAK_EVEN_GALLONS:g} gallons; the fuel discount stops "
+                        f"growing at {FUEL_MAX_GALLONS:g} gallons).")
     return "tie", (f"At exactly {BREAK_EVEN_GALLONS:g} gallons, 100 points are worth $1.00 either way; pick "
                    "whichever you will use first.")
 
