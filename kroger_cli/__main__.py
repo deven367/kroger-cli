@@ -37,7 +37,7 @@ class AppState:
 
 def _fail(state: AppState, message: str, code: int = 1):
     if state._cli is not None:  # last line of defence: never echo credentials
-        message = sanitize(message, state._cli.credentials())
+        message = sanitize(message, (*state._cli.credentials(), state._cli.settings.api_credentials()[1]))
     if state.json_output:
         click.echo(json.dumps({"ok": False, "error": message}))
     else:
@@ -248,6 +248,9 @@ def survey(ctx, mark_done, list_only):
               help="Whether a monthly non-restaurant DoorDash card credit is available for unmatched items.")
 @click.option("--dashpass-min-cents", type=click.IntRange(min=0), default=1200, show_default=True,
               help="DashPass free-delivery subtotal threshold, in cents.")
+@click.option("--prices/--no-prices", default=False, show_default=True,
+              help="Look up local shelf prices via the Public API (needs KROGER_CLIENT_ID/SECRET and a default "
+                   "store; ignored with --offline). Items on sale route in_store.")
 @click.pass_context
 def plan(ctx, items, **options):
     """Plan a shopping list: in-store Kroger with coupons vs a DoorDash credit order.
@@ -257,6 +260,40 @@ def plan(ctx, items, **options):
     in_store, doordash_credit_candidate (for dd-cli), or blocked_diet.
     """
     run(ctx, lambda k: k.option_plan(items, **options))
+
+
+@cli.command("stores")
+@click.option("--zip", "zip_code", metavar="ZIP", default=None, help="Search for stores near this 5-digit ZIP code.")
+@click.option("--chain", default=None, help="Only this chain, e.g. KROGER, RALPHS, FRYS.")
+@click.option("--radius", type=click.IntRange(1, 100), default=10, show_default=True, help="Search radius in miles.")
+@click.option("--limit", type=click.IntRange(1, 200), default=10, show_default=True, help="Maximum stores to list.")
+@click.option("--set-default", metavar="LOCATION_ID", default=None,
+              help="Save this store as the default for `price` and `plan --prices` (offline).")
+@click.pass_context
+def stores(ctx, **options):
+    """Find nearby stores via the official Kroger Public API and pick a default.
+
+    Needs KROGER_CLIENT_ID and KROGER_CLIENT_SECRET (free app at
+    developer.kroger.com) for searching; --set-default alone works offline.
+    """
+    run(ctx, lambda k: k.option_stores(**options))
+
+
+@cli.command("price")
+@click.argument("query")
+@click.option("--location-id", metavar="LOCATION_ID", default=None,
+              help="Store to price at (default: KROGER_LOCATION_ID or `kroger stores --set-default`).")
+@click.option("--brand", default=None, help="Only products of this brand.")
+@diet_options
+@click.option("--limit", type=click.IntRange(1, 50), default=10, show_default=True, help="Maximum products to list.")
+@click.pass_context
+def price(ctx, query, **options):
+    """Local regular and promo prices, aisle, stock and diet status for QUERY.
+
+    Uses the official Kroger Public API (KROGER_CLIENT_ID/KROGER_CLIENT_SECRET);
+    no browser or sign-in needed.
+    """
+    run(ctx, lambda k: k.option_price(query, **options))
 
 
 @cli.command("login")

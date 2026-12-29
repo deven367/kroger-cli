@@ -1,4 +1,4 @@
-.PHONY: help sync test lint check clean login status offers clip clip-dry rewards plan survey
+.PHONY: help sync test lint check clean login status offers clip clip-dry rewards plan survey stores price
 
 UV ?= uv
 KROGER := $(UV) run kroger
@@ -38,6 +38,12 @@ rewards: ## Show expiring fuel points and grocery-vs-fuel recommendation
 
 plan: ## Plan a shopping list (pass ARGS="milk chips" or ARGS="--list groceries.txt")
 	$(KROGER) plan $(ARGS)
+
+stores: ## Find nearby stores via the Public API (ARGS="--zip 12345" or ARGS="--set-default ID")
+	$(KROGER) stores $(ARGS)
+
+price: ## Local prices, aisles and diet status via the Public API (ARGS="milk")
+	$(KROGER) price $(ARGS)
 
 survey: ## Fetch pre-filled survey link for your latest receipt
 	$(KROGER) survey $(ARGS)

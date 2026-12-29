@@ -17,7 +17,7 @@ from kroger_cli.errors import KrogerAPIError, KrogerAuthError
 from kroger_cli.store import KrogerStore
 
 SUBCOMMANDS = ["account-info", "clip-coupons", "offers", "purchases-summary", "points-balance", "survey", "login",
-               "logout", "rewards", "plan"]
+               "logout", "rewards", "plan", "stores", "price"]
 
 
 # Click < 8.2 (the Python 3.9 lock) mixes stderr into stdout unless asked not to; newer Click always separates them.

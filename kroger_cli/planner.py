@@ -5,8 +5,9 @@ SQLite clip history). Each list item is diet-checked, matched against Kroger
 offers, and routed to one of:
 
 * ``blocked_diet``: denied by the diet rules (or uncertain without ``include_review``);
-* ``in_store``: a Kroger coupon/deal applies (clip it before checkout), or no
-  DoorDash credit is available;
+* ``in_store``: a Kroger coupon/deal applies (clip it before checkout), the
+  local store has it on sale (optional Public API price lookup), or no DoorDash
+  credit is available;
 * ``doordash_credit_candidate``: allowed, no Kroger deal, and a monthly
   non-restaurant card credit can cover it through ``dd-cli``.
 """
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 import datetime
 import shlex
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from itertools import takewhile
 
@@ -64,6 +65,7 @@ class PlannedItem:
     route: str
     reason: str
     matches: list[CouponMatch] = field(default_factory=list)
+    in_store_price: dict | None = None  # Product.price_summary() from the Public API, when looked up
 
     @property
     def clipped_coupon_ids(self) -> list[str]:
@@ -89,6 +91,7 @@ class PlannedItem:
             "clipped_coupon_ids": self.clipped_coupon_ids,
             "unclipped_coupon_ids": self.unclipped_coupon_ids,
             "coupons_to_clip": self.coupons_to_clip,
+            "in_store_price": self.in_store_price,
         }
 
 
@@ -158,6 +161,7 @@ def plan_shopping_list(items: Iterable[str], *, catalog: CouponCatalog, diet_con
                        include_review: bool = False, credit_available: bool = True, dashpass_min_cents: int = 1200,
                        clipped_ids: Iterable[str] = (), include_cashback: bool = True,
                        today: datetime.date | None = None,
+                       price_lookup: Callable[[str], dict | None] | None = None,
                        clip_command: Sequence[str] = ("kroger", "clip-coupons")) -> ShoppingPlan:
     """Route every list item to ``in_store``, ``doordash_credit_candidate`` or ``blocked_diet``.
 
@@ -165,6 +169,8 @@ def plan_shopping_list(items: Iterable[str], *, catalog: CouponCatalog, diet_con
     (callers add the domain/diet options the plan was made with); the planner
     appends ``--include-review``/``--include-cashback`` when the chosen coupons
     need them and only the ids that fit the account's free clip slots.
+    ``price_lookup(item)`` (called only for diet-allowed items) returns a
+    local in-store price summary; an ``on_sale`` price counts as a Kroger deal.
     """
     today = today or datetime.date.today()
     include_review = include_review or diet_config.include_review
@@ -187,16 +193,23 @@ def plan_shopping_list(items: Iterable[str], *, catalog: CouponCatalog, diet_con
                                        f"diet status uncertain ({verdict.reason}); use --include-review to plan it"))
             continue
         matches = _match_coupons(item, coupons, clipped, diet_config=diet_config, include_review=include_review)
+        price = price_lookup(item) if price_lookup else None
         if matches:
             best = matches[0]
             state = "clipped" if best.clipped else "clip before checkout"
             reason = f"{DEAL_LABELS.get(best.offer_type, best.offer_type)}: {best.title} ({state})"
-            planned.append(PlannedItem(item, verdict, "in_store", reason, matches))
+            planned.append(PlannedItem(item, verdict, "in_store", reason, matches, price))
+        elif price and price.get("on_sale"):
+            regular = f" (reg ${price['regular_cents'] / 100:.2f})" if price.get("regular_cents") else ""
+            planned.append(PlannedItem(item, verdict, "in_store", f"on sale in store: {price['description']} "
+                                       f"${price['promo_cents'] / 100:.2f}{regular}", matches, price))
         elif not credit_available:
-            planned.append(PlannedItem(item, verdict, "in_store", "no Kroger deal; no DoorDash credit available"))
+            planned.append(PlannedItem(item, verdict, "in_store", "no Kroger deal; no DoorDash credit available",
+                                       matches, price))
         else:
             planned.append(PlannedItem(item, verdict, "doordash_credit_candidate",
-                                       "no Kroger coupon or deal; a good fit for the DoorDash card credit"))
+                                       "no Kroger coupon or deal; a good fit for the DoorDash card credit", matches,
+                                       price))
 
     plan = ShoppingPlan(diet_config.profile, include_review, credit_available, dashpass_min_cents, planned)
     plan.remaining_slots = clip_capacity(CouponCatalog(active, catalog.clipped_count, catalog.clip_cap))[2]

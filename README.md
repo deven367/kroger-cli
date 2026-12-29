@@ -72,6 +72,8 @@ Run `kroger --help` for full option lists, or `kroger` with no subcommand for th
 | `kroger clip-coupons` | Clip top diet-compatible coupons within the clip cap (supports `--dry-run`, `--ids`, `--list`, `--limit`, `--cap`) |
 | `kroger rewards [--tank-gallons N] [--offline]` | Expiring fuel points and grocery-vs-fuel redemption recommendation |
 | `kroger plan [ITEMS...] [--list FILE] [--offline]` | Diet-check a shopping list, match coupons, and route in-store vs. delivery-credit items |
+| `kroger stores [--zip ZIP] [--set-default ID]` | Find nearby stores via the official Public API and save a default store |
+| `kroger price QUERY [--location-id ID]` | Local regular/promo prices, aisle, stock, and diet status via the Public API |
 | `kroger survey [--list \| --mark-done ID]` | Fetch pre-filled survey link for your latest receipt and track completion |
 | `kroger points-balance` | Display loyalty point balances and record a snapshot in SQLite |
 | `kroger purchases-summary` | Display yearly visit, spend, and savings totals (saved to SQLite) |
@@ -129,7 +131,21 @@ kroger rewards --tank-gallons 12       # compare fuel (10c/gal) vs grocery ($1/1
 kroger rewards --offline --json        # check latest saved snapshot without launching Chromium
 kroger plan --list groceries.txt       # diet-check, match coupons, suggest unclipped IDs & routing
 kroger plan --offline milk chips       # offline plan using cached catalog + SQLite clip history
+kroger plan --prices milk chips        # also look up local shelf prices; items on sale route in-store
 ```
+
+## Official Public API (Prices & Stores)
+
+`kroger stores` and `kroger price` (and `kroger plan --prices`) use the official [Kroger Public Developer API](https://developer.kroger.com) instead of the browser: no sign-in, no Playwright. Register a free app there (scope `product.compact`) and export its credentials, or put them under `[api]` (`client_id`, `client_secret`) in `config.ini`; env vars win and are never written to disk.
+
+```bash
+export KROGER_CLIENT_ID=... KROGER_CLIENT_SECRET=...
+kroger stores --zip 12345                 # nearby stores with their 8-character location IDs
+kroger stores --set-default 01234567      # save the default store (offline; KROGER_LOCATION_ID overrides it)
+kroger price "greek yogurt" --json        # regular/promo cents, savings, aisle, stock, diet verdict
+```
+
+`kroger plan --prices` attaches `in_store_price` (regular/promo cents, sale flag, aisle, UPC, size) to each diet-allowed item for comparison with a `dd-cli` cart, and routes items on sale at your store to `in_store`.
 
 ## Scheduled Automation (Cron Example)
 
