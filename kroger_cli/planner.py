@@ -16,7 +16,8 @@ from __future__ import annotations
 import datetime
 import shlex
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from itertools import takewhile
 
 from kroger_cli.coupons import Coupon, CouponCatalog, _matches, _tokens, clip_capacity, score_coupon
 from kroger_cli.diet import DietConfig, DietVerdict, classify_item
@@ -34,13 +35,11 @@ DEAL_LABELS = {
 
 def coupon_is_active(coupon: Coupon, today: datetime.date) -> bool:
     """False only when the coupon has a parseable ISO expiration date before ``today``."""
-    value = (coupon.expiration_date or "").strip()
-    if len(value) >= 10:
-        try:
-            return datetime.date.fromisoformat(value[:10]) >= today
-        except ValueError:
-            return True
-    return True
+    value = (coupon.expiration_date or "").strip()[:10]
+    try:
+        return len(value) < 10 or datetime.date.fromisoformat(value) >= today
+    except ValueError:
+        return True
 
 
 @dataclass
@@ -55,10 +54,7 @@ class CouponMatch:
     diet_status: str = "allow"
 
     def to_dict(self) -> dict:
-        return {"coupon_id": self.coupon_id, "title": self.title, "offer_type": self.offer_type,
-                "deal": DEAL_LABELS.get(self.offer_type, self.offer_type), "savings_label": self.savings_label,
-                "savings_cents": self.savings_cents, "clipped": self.clipped, "score": self.score,
-                "diet_status": self.diet_status}
+        return {**asdict(self), "deal": DEAL_LABELS.get(self.offer_type, self.offer_type)}
 
 
 @dataclass
@@ -80,12 +76,7 @@ class PlannedItem:
     @property
     def coupons_to_clip(self) -> list[str]:
         """Unclipped matches ranked above the best already-clipped one (all of them if none is clipped)."""
-        out = []
-        for match in self.matches:
-            if match.clipped:
-                break
-            out.append(match.coupon_id)
-        return out
+        return [m.coupon_id for m in takewhile(lambda m: not m.clipped, self.matches)]
 
     def to_dict(self) -> dict:
         return {
@@ -118,11 +109,7 @@ class ShoppingPlan:
 
     @property
     def unclipped_matching_coupon_ids(self) -> list[str]:
-        ids: dict[str, None] = {}
-        for item in self.by_route("in_store"):
-            for coupon_id in item.coupons_to_clip:
-                ids.setdefault(coupon_id)
-        return list(ids)
+        return list(dict.fromkeys(cid for item in self.by_route("in_store") for cid in item.coupons_to_clip))
 
     def counts(self) -> dict[str, int]:
         counts = {route: len(self.by_route(route)) for route in ROUTES}

@@ -126,9 +126,6 @@ def account_info(ctx):
     run(ctx, lambda k: k.option_account_info())
 
 
-DIET_PROFILES = PROFILES
-
-
 def _options(*options):
     def decorate(func):
         for option in reversed(options):
@@ -139,7 +136,7 @@ def _options(*options):
 
 
 diet_options = _options(
-    click.option("--diet", type=click.Choice(DIET_PROFILES, case_sensitive=False), default=None,
+    click.option("--diet", type=click.Choice(PROFILES, case_sensitive=False), default=None,
                  help="Dietary profile (default: diet.toml `profile`, else lacto-vegetarian)."),
     click.option("--diet-file", type=click.Path(dir_okay=False), default=None,
                  help="diet.toml with profile/allow/deny/include_review (env: KROGER_DIET_FILE; "

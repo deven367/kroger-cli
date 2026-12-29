@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS surveys (
 # Columns added after version 1 (``ALTER TABLE`` on older databases).
 MIGRATIONS = {"clipped_coupons": ("seen_at TEXT", "coupon_json TEXT")}
 SURVEY_STATUSES = ("pending", "completed")
+SURVEY_SELECT = "SELECT entry_id, receipt_date, survey_url, status, created_at, completed_at FROM surveys"
 
 # Words that say nothing about *what* was bought (sizes, units, marketing fluff).
 HISTORY_STOPWORDS = frozenset("""
@@ -154,6 +155,7 @@ def _receipt_items(purchase: Mapping) -> list[dict]:
         upc = _first(merged, ("baseUpc", "upc", "itemUpc", "gtin13"))
         if description is None and upc is None:
             continue
+        brand = _first(merged, ("brand", "brandName"))
         quantity = _first(merged, ("quantity", "unitQuantity", "itemQuantity"))
         try:
             quantity = float(quantity) if quantity is not None else None
@@ -162,8 +164,7 @@ def _receipt_items(purchase: Mapping) -> list[dict]:
         out.append({
             "upc": str(upc) if upc is not None else None,
             "description": str(description) if description is not None else None,
-            "brand": (str(_first(merged, ("brand", "brandName"))) if _first(merged, ("brand", "brandName"))
-                      else None),
+            "brand": str(brand) if brand else None,
             "quantity": quantity,
             "paid_cents": to_cents(_first(merged, ("pricePaid", "totalPrice", "extendedPrice", "price"))),
             "savings_cents": to_cents(_first(merged, ("totalSavings", "savings", "savingsAmount"))),
@@ -400,9 +401,8 @@ class KrogerStore:
         return self.get_survey(domain, account_key, entry_id)  # type: ignore[return-value]
 
     def get_survey(self, domain: str, account_key: str, entry_id: str) -> dict | None:
-        rows = self._rows(
-            "SELECT entry_id, receipt_date, survey_url, status, created_at, completed_at FROM surveys "
-            "WHERE domain = ? AND account_key = ? AND entry_id = ?", (domain, account_key, entry_id))
+        rows = self._rows(f"{SURVEY_SELECT} WHERE domain = ? AND account_key = ? AND entry_id = ?",
+                          (domain, account_key, entry_id))
         return rows[0] if rows else None
 
     def mark_survey_completed(self, domain: str, account_key: str, entry_id: str, *,
@@ -417,8 +417,7 @@ class KrogerStore:
         return self.get_survey(domain, account_key, entry_id)  # type: ignore[return-value]
 
     def list_surveys(self, domain: str, account_key: str, status: str | None = None) -> list[dict]:
-        sql = ("SELECT entry_id, receipt_date, survey_url, status, created_at, completed_at FROM surveys "
-               "WHERE domain = ? AND account_key = ?")
+        sql = f"{SURVEY_SELECT} WHERE domain = ? AND account_key = ?"
         params: list[Any] = [domain, account_key]
         if status is not None:
             sql += " AND status = ?"

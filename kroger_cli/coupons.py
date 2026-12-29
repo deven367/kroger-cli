@@ -82,8 +82,7 @@ class CouponCatalog:
     clip_endpoints: list[dict] = field(default_factory=list)  # observed during discovery (debug/info only)
 
     def to_dict(self) -> dict:
-        return {"coupons": [c.to_dict() for c in self.coupons], "clipped_count": self.clipped_count,
-                "clip_cap": self.clip_cap, "clip_endpoints": list(self.clip_endpoints)}
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CouponCatalog:
@@ -292,13 +291,9 @@ def coupon_from_item(item: Mapping, *, cash_back: bool = False, source: str = "a
 
 
 def _int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
+    return int(value.strip()) if isinstance(value, str) and value.strip().isdigit() else None
 
 
 def _looks_like_coupon(item: Any) -> bool:
