@@ -1,5 +1,11 @@
 # Kroger CLI
 
+[![CI](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-green.svg)](LICENSE)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+
 Find nearby stores, check local shelf prices and sales, and plan a diet-filtered shopping list. This unofficial CLI uses the [Kroger Public Developer API](https://developer.kroger.com/) for all store and product data.
 
 ## Quick start
@@ -64,4 +70,4 @@ Run `make sync` to install development dependencies and `make check` to lint and
 
 ## License
 
-MIT. Based on the [original Kroger CLI](https://github.com/Shmakov/kroger-cli).
+[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`) — permissive MIT-style terms for everyone except Anthropic, PBC. Originally inspired by [Shmakov/kroger-cli](https://github.com/Shmakov/kroger-cli).
