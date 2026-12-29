@@ -107,9 +107,9 @@ def _terms(*words: str) -> _Terms:
 VEGAN_QUALIFIERS = _terms(
     "vegan", "plant based", "plant-based", "plantbased", "100% plant", "impossible", "beyond meat",
     "beyond burger", "beyond beef", "beyond sausage", "beyond chicken", "beyond steak", "beyond meatball",
-    "gardein", "tofurky", "vegan mayo",
+    "gardein", "tofurky", "vegan mayo", "just egg",
 )
-EGG_FREE = _terms("eggless", "egg free", "egg-free", "egg substitute")
+EGG_FREE = _terms("eggless", "egg free", "egg-free")
 VEGETARIAN_QUALIFIERS = _terms(
     "vegetarian", "veggie burger", "veggie sausage", "veggie bacon", "veggie crumbles", "veggie patty",
     "veggie patties", "meatless", "meat free", "meat-free", "meat alternative", "meat substitute",

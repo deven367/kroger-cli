@@ -297,3 +297,13 @@ def test_invalid_diet_toml(tmp_path, content, match):
     path.write_text(content)
     with pytest.raises(ConfigError, match=match):
         load_diet_config(path)
+
+
+def test_egg_beaters_denied_while_just_egg_allowed():
+    for profile in ("lacto-vegetarian", "vegan"):
+        config = DietConfig(profile=profile)
+        verdict = classify_item("Egg Beaters Original Liquid Egg Substitute", config=config)
+        assert verdict.status == "deny", (profile, verdict)
+        just_egg = classify_item("JUST Egg Folded Plant-Based", config=config)
+        assert just_egg.status == "allow", (profile, just_egg)
+
