@@ -7,7 +7,7 @@ I got tired of manually applying the digital coupons while grocery shopping and 
 
 * Display basic information from your account (name, address, rewards card number, etc)
 * [Complete the Kroger’s Survey on your behalf](images/Kroger-Survey.gif) (to earn 50 points and enter the sweepstake)
-* [Clip Digital Coupons](#clip-digital-coupons) (first 150 coupons only, sorted by relevance)
+* [Clip Digital Coupons](#coupons-and-dietary-filter) (best diet-compatible coupons first, verified, within the clip cap)
 * [Display Purchases Summary](#purchases-summary) (number of store visits and dollars spent)
 * [Retrieve Points Balance](#fuel-points-balance)
 
@@ -60,6 +60,35 @@ Run `kroger --help` for all commands, or run `kroger` without a command for the 
 Every command exits non-zero on failure, so it is safe to script, e.g. `kroger --json points-balance`.
 
 Set `KROGER_NO_SANDBOX=1` only if Chromium's sandbox cannot start (some containers).
+
+Coupons and dietary filter
+--------------------------
+
+```bash
+kroger offers                          # read-only ranked list with diet verdicts and reasons
+kroger clip-coupons --dry-run          # show what would be clipped; changes nothing
+kroger clip-coupons --list groceries.txt --limit 40
+kroger clip-coupons --ids 123,456      # clip specific coupons (diet rules still apply)
+```
+
+Coupons are ranked by fuel-point multipliers, free items, shopping-list matches (`--list`, one item per line),
+Weekly Digital Deals, personalized offers, then Cash Back (`--include-cashback`), with dollar value breaking ties.
+Selection stays within the account's clip cap (Kroger's reported cap, else 150; `--cap` can only lower it). Each
+clip is verified (a non-redirected 2xx JSON response or the button switching to "Unclip"; clips replayed through
+Kroger's API are re-checked once after a reload); failures are reported and exit non-zero.
+
+The default profile is `lacto-vegetarian` (no meat, fish, gelatin, lard or eggs; dairy and sweet baked goods are
+fine). Other profiles: `vegetarian`, `vegan`, `none` (`--diet`). Items that often hide meat, broth or egg (soups,
+chili, ramen, fried rice...), and generic "vegetarian"/MorningStar/Quorn products without an explicit vegan or
+egg-free label, are skipped unless `--include-review` is given. Optional overrides go in
+`~/.config/kroger-cli/diet.toml` (or `KROGER_DIET_FILE` / `--diet-file`):
+
+```toml
+profile = "lacto-vegetarian"
+allow = ["Turkey Hill"]   # whole words/brands always allowed
+deny = ["Nestle"]         # whole words/brands always denied (wins over allow; "ham" won't match "graham")
+include_review = false
+```
 
 Development
 -----------

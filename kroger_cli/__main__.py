@@ -12,6 +12,7 @@ import sys
 
 import click
 
+from kroger_cli.diet import PROFILES  # light: no Playwright, no KrogerCLI
 from kroger_cli.errors import KrogerError
 
 
@@ -88,10 +89,58 @@ def account_info(ctx):
     run(ctx, lambda k: k.option_account_info())
 
 
-@cli.command("clip-coupons", help="Clip all digital coupons.")
+DIET_PROFILES = PROFILES
+
+
+def coupon_filter_options(func):
+    """Options shared by `offers` and `clip-coupons`."""
+    options = [
+        click.option("--diet", type=click.Choice(DIET_PROFILES, case_sensitive=False), default=None,
+                     help="Dietary profile (default: diet.toml `profile`, else lacto-vegetarian)."),
+        click.option("--diet-file", type=click.Path(dir_okay=False), default=None,
+                     help="diet.toml with profile/allow/deny/include_review (env: KROGER_DIET_FILE; "
+                          "default ~/.config/kroger-cli/diet.toml)."),
+        click.option("--include-review", is_flag=True,
+                     help="Also include coupons whose diet status is uncertain (soups, chili, ramen, ...)."),
+        click.option("--include-cashback", is_flag=True, help="Also load and consider Cash Back offers."),
+        click.option("--list", "list_file", type=click.Path(exists=True, dir_okay=False), default=None,
+                     help="Shopping list file (one item per line); matching coupons rank higher."),
+        click.option("--limit", type=click.IntRange(min=1), default=None, help="Consider at most N coupons."),
+    ]
+    for option in reversed(options):
+        func = option(func)
+    return func
+
+
+@cli.command("offers")
+@coupon_filter_options
+@click.option("--unclipped-only", is_flag=True, help="Hide coupons that are already clipped.")
 @click.pass_context
-def clip_coupons(ctx):
-    run(ctx, lambda k: k.option_clip_coupons())
+def offers(ctx, diet, diet_file, include_review, include_cashback, list_file, limit, unclipped_only):
+    """Show available coupons ranked by priority, with diet verdicts (read-only)."""
+    run(ctx, lambda k: k.option_offers(diet=diet, diet_file=diet_file, include_review=include_review,
+                                       include_cashback=include_cashback, list_file=list_file, limit=limit,
+                                       unclipped_only=unclipped_only))
+
+
+@cli.command("clip-coupons")
+@click.option("--dry-run", is_flag=True, help="Show what would be clipped without clipping anything.")
+@coupon_filter_options
+@click.option("--cap", type=click.IntRange(min=1), default=None,
+              help="Clip cap to respect (can only lower the cap Kroger reports; default 150).")
+@click.option("--ids", default=None, metavar="ID[,ID...]", help="Only clip these comma-separated coupon ids.")
+@click.pass_context
+def clip_coupons(ctx, dry_run, diet, diet_file, include_review, include_cashback, list_file, limit, cap, ids):
+    """Clip the best diet-compatible digital coupons, verifying each clip.
+
+    Coupons are ranked: fuel-point multipliers, free items, shopping-list
+    matches, Weekly Digital Deals, personalized offers, then Cash Back, with
+    dollar value breaking ties. Uncertain items are skipped unless
+    --include-review is given.
+    """
+    run(ctx, lambda k: k.option_clip_coupons(dry_run=dry_run, diet=diet, diet_file=diet_file,
+                                             include_review=include_review, include_cashback=include_cashback,
+                                             list_file=list_file, limit=limit, cap=cap, ids=ids))
 
 
 @cli.command("purchases-summary", help="Purchases Summary.")

@@ -13,12 +13,15 @@ import time
 import click
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from kroger_cli import helper
 from kroger_cli.api import KrogerAPI
 from kroger_cli.config import Settings
+from kroger_cli.coupons import PlannedCoupon, load_shopping_list, parse_ids, select_coupons
+from kroger_cli.diet import DietConfig, load_diet_config
 from kroger_cli.errors import KrogerAPIError, KrogerError
 
 
@@ -92,7 +95,7 @@ class KrogerCLI:
 
         actions = {
             1: ("Display account info", self.option_account_info),
-            2: ("Clip all digital coupons", self.option_clip_coupons),
+            2: ("Clip recommended digital coupons (diet-filtered, best first)", self.option_clip_coupons),
             3: ("Purchases Summary", self.option_purchases_summary),
             4: ("Points Balance", self.option_points_balance),
             5: ("Complete Kroger’s Survey (to earn 50 points)", self.option_survey),
@@ -205,11 +208,108 @@ class KrogerCLI:
             self.show(f"{p['name']}: [bold]{p['description']}[/bold]")
         return {"ok": True, "programs": programs}
 
-    def option_clip_coupons(self) -> dict:
-        result = self.api.clip_coupons()
-        if not isinstance(result, dict) or not result.get("ok"):
+    # --------------------------------------------------------------- coupons
+
+    @staticmethod
+    def _diet_config(diet: str | None, diet_file, include_review: bool) -> DietConfig:
+        return load_diet_config(diet_file, profile=diet, include_review=True if include_review else None)
+
+    @staticmethod
+    def _offer_table(title: str, rows: list[tuple[PlannedCoupon, str]]) -> Table:
+        table = Table(title=title, show_lines=False)
+        for column, kwargs in (("#", {"justify": "right"}), ("Score", {"justify": "right"}), ("Type", {}),
+                               ("Savings", {}), ("Coupon", {"ratio": 3}), ("Diet", {}), ("Why", {"ratio": 2}),
+                               ("ID", {"overflow": "fold"})):
+            table.add_column(column, **kwargs)
+        colours = {"allow": "green", "review": "yellow", "deny": "red"}
+        for i, (p, status) in enumerate(rows, 1):
+            c = p.coupon
+            coupon = f"[bold]{escape(c.title)}[/bold]" + (
+                f"\n[dim]{escape(c.short_description)}[/dim]" if c.short_description else "")
+            if status != "would_clip":
+                coupon += f"\n[italic]{status.replace('_', ' ')}[/italic]"
+            diet = f"[{colours[p.verdict.status]}]{p.verdict.status}[/{colours[p.verdict.status]}]"
+            table.add_row(str(i), str(p.score), c.offer_type.replace("_", " "), escape(c.savings_label or "-"),
+                          coupon, f"{diet}\n[dim]{escape(p.verdict.reason)}[/dim]",
+                          escape("; ".join(p.reasons) or "-"), escape(c.coupon_id))
+        return table
+
+    def option_offers(self, *, diet: str | None = None, diet_file=None, include_review: bool = False,
+                      include_cashback: bool = False, list_file=None, limit: int | None = None,
+                      unclipped_only: bool = False) -> dict:
+        """Read-only ranked view of available coupons (never clips anything)."""
+        diet_config = self._diet_config(diet, diet_file, include_review)
+        shopping = load_shopping_list(list_file) if list_file else []
+        catalog = self.api.fetch_coupons(include_cashback)
+        plan = select_coupons(catalog, diet_config=diet_config, include_cashback=include_cashback,
+                              shopping_list=shopping)
+        rows = [(p, "would_clip") for p in plan.selected] + [(p, "over_cap") for p in plan.skipped_cap]
+        if not unclipped_only:
+            rows += [(p, "clipped") for p in plan.already_clipped_items]
+        rows.sort(key=lambda r: -r[0].score)
+        if limit is not None:
+            rows = rows[:limit]
+
+        self.show(self._offer_table(f"Coupons ranked for {diet_config.profile}", rows))
+        hidden = []
+        if plan.skipped_diet:
+            hidden.append(f"{len(plan.skipped_diet)} not {diet_config.profile}")
+        if plan.skipped_review:
+            hidden.append(f"{len(plan.skipped_review)} uncertain (--include-review)")
+        if plan.skipped_cashback:
+            hidden.append(f"{len(plan.skipped_cashback)} Cash Back (--include-cashback)")
+        self.show(f"{len(rows)} shown; clip cap {plan.effective_cap}, {plan.already_clipped} already clipped, "
+                  f"{plan.remaining_slots} slots left" + (f"; hidden: {', '.join(hidden)}" if hidden else ""))
+        return {
+            "ok": True,
+            "diet": diet_config.to_dict(),
+            "include_review": plan.include_review,
+            "include_cashback": include_cashback,
+            "effective_cap": plan.effective_cap,
+            "already_clipped": plan.already_clipped,
+            "remaining_slots": plan.remaining_slots,
+            "count": len(rows),
+            "offers": [{**p.to_dict(), "status": status} for p, status in rows],
+            "hidden": {
+                "diet": [p.to_dict() for p in plan.skipped_diet],
+                "review": [p.to_dict() for p in plan.skipped_review],
+                "cashback": [p.to_dict() for p in plan.skipped_cashback],
+            },
+            "counts": plan.counts(),
+        }
+
+    def option_clip_coupons(self, *, dry_run: bool = False, diet: str | None = None, diet_file=None,
+                            include_review: bool = False, include_cashback: bool = False, list_file=None,
+                            limit: int | None = None, cap: int | None = None, ids: str | None = None) -> dict:
+        diet_config = self._diet_config(diet, diet_file, include_review)
+        shopping = load_shopping_list(list_file) if list_file else []
+        # A real clip run re-reads coupons so the cap math uses live clipped counts.
+        catalog = self.api.fetch_coupons(include_cashback, fresh=not dry_run)
+        plan = select_coupons(catalog, diet_config=diet_config, include_cashback=include_cashback,
+                              shopping_list=shopping, limit=limit, cap=cap, ids=parse_ids(ids))
+        result = self.api.clip_selected_coupons(plan, dry_run=dry_run)
+        if not isinstance(result, dict):
             raise KrogerAPIError("Couldn't clip the coupons.")
-        self.show(f"[bold]Clicked {result.get('clipped', 0)} coupon buttons on your account! :thumbs_up:[/bold]")
+
+        if dry_run:
+            self.show(self._offer_table("Dry run: coupons that would be clipped",
+                                        [(p, "would_clip") for p in plan.selected]))
+            self.show(f"[bold]Dry run:[/bold] would clip {result['selected']} coupons "
+                      f"(cap {result['effective_cap']}, {result['already_clipped']} already clipped, "
+                      f"{result['remaining_slots']} slots left). Nothing was changed.")
+        else:
+            self.show(f"[bold]Clipped {result['clipped']} coupons[/bold] ({result['failed']} failed, "
+                      f"{result['already_clipped']} already clipped, {result['remaining_slots_after']} slots left).")
+            for item in result["failed_coupons"]:
+                self.show(f"[red]Failed:[/red] {escape(item['title'])} ({escape(item['coupon_id'])}): "
+                          f"{escape(item.get('error', ''))}")
+        skipped = [f"{result[key]} {label}" for key, label in (
+            ("skipped_diet", "diet"), ("skipped_review", "uncertain diet"), ("skipped_cap", "over cap"),
+            ("skipped_limit", "over --limit"), ("skipped_cashback", "Cash Back")) if result.get(key)]
+        if skipped:
+            self.show("Skipped: " + ", ".join(skipped))
+        if result["missing_ids"]:
+            self.show("[yellow]Coupon ids not found:[/yellow] " + ", ".join(result["missing_ids"]))
         return result
 
     def option_purchases_summary(self) -> dict:

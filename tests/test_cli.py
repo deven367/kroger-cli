@@ -9,9 +9,11 @@ from kroger_cli import config as cfg
 from kroger_cli.__main__ import cli
 from kroger_cli.api import KrogerAPI
 from kroger_cli.cli import KrogerCLI
-from kroger_cli.errors import KrogerAuthError
+from kroger_cli.coupons import Coupon, CouponCatalog
+from kroger_cli.errors import KrogerAPIError, KrogerAuthError
 
-SUBCOMMANDS = ["account-info", "clip-coupons", "purchases-summary", "points-balance", "survey", "login", "logout"]
+SUBCOMMANDS = ["account-info", "clip-coupons", "offers", "purchases-summary", "points-balance", "survey", "login",
+               "logout"]
 
 
 def invoke(*args):
@@ -133,18 +135,6 @@ def test_purchases_summary_none_fails(monkeypatch):
     assert invoke("purchases-summary").exit_code == 1
 
 
-def test_clip_coupons_json(monkeypatch):
-    monkeypatch.setattr(KrogerAPI, "clip_coupons", lambda self: {"ok": True, "clipped": 7})
-    result = invoke("--json", "clip-coupons")
-    assert result.exit_code == 0
-    assert json.loads(result.stdout) == {"ok": True, "clipped": 7}
-
-
-def test_clip_coupons_failure_exit(monkeypatch):
-    monkeypatch.setattr(KrogerAPI, "clip_coupons", lambda self: None)
-    assert invoke("clip-coupons").exit_code == 1
-
-
 def test_account_info_saves_profile_privately(monkeypatch):
     monkeypatch.setattr(KrogerAPI, "get_account_info", lambda self: {
         "userId": "u1", "firstName": "Ann", "address": {"city": "Springfield"}})
@@ -184,12 +174,12 @@ def test_domain_flag_used(monkeypatch):
 def test_no_cache_and_headed_flags_reach_api(monkeypatch):
     seen = {}
 
-    def fake(self):
+    def fake(self, include_cashback=False, *, fresh=False):
         seen.update(no_cache=self.no_cache, headless=self.browser_options["headless"])
-        return {"ok": True, "clipped": 0}
+        return CouponCatalog([Coupon("1", "Milk")])
 
-    monkeypatch.setattr(KrogerAPI, "clip_coupons", fake)
-    assert invoke("--no-cache", "--disable-headless", "clip-coupons").exit_code == 0
+    monkeypatch.setattr(KrogerAPI, "fetch_coupons", fake)
+    assert invoke("--no-cache", "--disable-headless", "clip-coupons", "--dry-run").exit_code == 0
     assert seen == {"no_cache": True, "headless": False}
 
 
@@ -267,3 +257,151 @@ def test_playwright_timeout_wrapped_as_json_error(monkeypatch):
     payload = json.loads(result.stdout)
     assert payload["ok"] is False
     assert "Timeout 30000ms exceeded" in payload["error"]
+
+
+# ------------------------------------------------------------ coupons
+
+
+def sample_catalog():
+    return CouponCatalog([
+        Coupon("fuel", "4X Fuel Points", short_description="on gift cards", offer_type="fuel_points",
+               savings_label="4X Fuel Points"),
+        Coupon("milk", "Save $1.00 on Kroger Milk", savings_cents=100, savings_label="$1.00"),
+        Coupon("bread", "Save $0.50 on Bread", savings_cents=50, savings_label="$0.50"),
+        Coupon("bacon", "Save $2.00 on Bacon", savings_cents=200),
+        Coupon("soup", "Save $1.00 on Tomato Soup", savings_cents=100),
+        Coupon("eggs", "Save $1.00 on Large Eggs", savings_cents=100),
+        Coupon("cb", "$1 Cash Back on Granola", offer_type="cash_back", savings_cents=100),
+        Coupon("butter", "Save $1 on Butter", savings_cents=100, is_clipped=True),
+    ], clipped_count=10, clip_cap=150)
+
+
+@pytest.fixture
+def fake_coupons(monkeypatch):
+    calls = {"fetch": [], "clip": []}
+
+    def fetch(self, include_cashback=False, *, fresh=False):
+        calls["fetch"].append({"include_cashback": include_cashback, "fresh": fresh})
+        return sample_catalog()
+
+    async def clip(self, plan):
+        calls["clip"].append([p.coupon.coupon_id for p in plan.selected])
+        return {"clipped": [p.summary() | {"method": "dom"} for p in plan.selected], "failed": [], "already": []}
+
+    monkeypatch.setattr(KrogerAPI, "fetch_coupons", fetch)
+    monkeypatch.setattr(KrogerAPI, "_clip_selected", clip)
+    return calls
+
+
+def test_offers_json_ranked_with_diet_verdicts(fake_coupons):
+    result = invoke("--json", "offers")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert [o["coupon_id"] for o in data["offers"]] == ["fuel", "milk", "butter", "bread"]
+    assert data["offers"][0]["diet"]["status"] == "allow" and data["offers"][0]["score"] >= 1000
+    assert data["offers"][0]["status"] == "would_clip" and data["offers"][2]["status"] == "clipped"
+    assert {o["coupon_id"] for o in data["hidden"]["diet"]} == {"bacon", "eggs"}
+    assert [o["coupon_id"] for o in data["hidden"]["review"]] == ["soup"]
+    assert [o["coupon_id"] for o in data["hidden"]["cashback"]] == ["cb"]
+    assert data["diet"]["profile"] == "lacto-vegetarian"
+    assert data["effective_cap"] == 150 and data["already_clipped"] == 10 and data["remaining_slots"] == 140
+    assert fake_coupons["fetch"] == [{"include_cashback": False, "fresh": False}]
+    assert fake_coupons["clip"] == []  # read-only
+
+
+def test_offers_options(fake_coupons, tmp_path):
+    shopping = tmp_path / "list.txt"
+    shopping.write_text("bread\n")
+    result = invoke("--json", "offers", "--diet", "vegetarian", "--include-review", "--include-cashback",
+                    "--list", str(shopping), "--limit", "3", "--unclipped-only")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert [o["coupon_id"] for o in data["offers"]] == ["fuel", "bread", "cb"]
+    assert "shopping list: bread" in data["offers"][1]["reasons"]
+    assert data["count"] == 3 and data["include_review"] is True
+    assert fake_coupons["fetch"] == [{"include_cashback": True, "fresh": False}]
+
+
+def test_offers_text_table(fake_coupons, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "250")
+    result = invoke("offers")
+    assert result.exit_code == 0, result.output
+    assert "4X Fuel Points" in result.stdout and "lacto-vegetarian" in result.stdout
+    assert "Bacon" not in result.stdout
+    assert "hidden: 2 not lacto-vegetarian, 1 uncertain (--include-review), 1 Cash Back" in result.stdout
+
+
+def test_clip_coupons_dry_run_makes_no_mutations(fake_coupons):
+    result = invoke("--json", "clip-coupons", "--dry-run", "--cap", "12")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["dry_run"] is True and data["clipped"] == 0 and data["effective_cap"] == 12
+    assert data["remaining_slots"] == 2 and data["selected"] == 2 and data["skipped_cap"] == 1
+    assert [c["coupon_id"] for c in data["planned_coupons"]] == ["fuel", "milk"]
+    assert data["skipped_diet"] == 2 and data["skipped_review"] == 1 and data["skipped_cashback"] == 1
+    assert fake_coupons["clip"] == []
+    assert fake_coupons["fetch"] == [{"include_cashback": False, "fresh": False}]
+
+
+def test_clip_coupons_cap_can_only_lower_the_cap(fake_coupons):
+    result = invoke("--json", "clip-coupons", "--dry-run", "--cap", "200")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["effective_cap"] == 150 and data["remaining_slots"] == 140
+
+
+def test_clip_coupons_json_clips_fresh_selection(fake_coupons):
+    result = invoke("--json", "clip-coupons", "--limit", "2", "--include-review")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["ok"] and data["clipped"] == 2 and data["failed"] == 0 and not data["dry_run"]
+    assert [c["coupon_id"] for c in data["clipped_coupons"]] == ["fuel", "milk"]
+    assert data["skipped_limit"] == 2 and data["remaining_slots_after"] == 138
+    assert fake_coupons["fetch"] == [{"include_cashback": False, "fresh": True}]
+    assert fake_coupons["clip"] == [["fuel", "milk"]]
+
+
+def test_clip_coupons_ids_and_missing_ids_fail(fake_coupons):
+    result = invoke("--json", "clip-coupons", "--ids", "bread,nope")
+    assert result.exit_code == 1
+    data = json.loads(result.stdout)
+    assert data["ok"] is False and data["missing_ids"] == ["nope"] and data["clipped"] == 1
+    assert fake_coupons["clip"] == [["bread"]]
+
+
+def test_clip_coupons_text_output_and_diet_file(fake_coupons, tmp_path):
+    diet = tmp_path / "diet.toml"
+    diet.write_text('profile = "vegetarian"\ndeny = ["milk"]\n')
+    result = invoke("clip-coupons", "--diet-file", str(diet))
+    assert result.exit_code == 0, result.output
+    assert "Clipped 3 coupons" in result.stdout
+    assert fake_coupons["clip"] == [["fuel", "eggs", "bread"]]
+
+
+def test_clip_coupons_failures_exit_nonzero(monkeypatch, fake_coupons):
+    async def clip(self, plan):
+        return {"clipped": [], "already": [],
+                "failed": [p.summary() | {"error": "clip not confirmed"} for p in plan.selected]}
+
+    monkeypatch.setattr(KrogerAPI, "_clip_selected", clip)
+    result = invoke("clip-coupons", "--ids", "milk")
+    assert result.exit_code == 1
+    assert "Failed:" in result.stdout and "clip not confirmed" in result.stdout
+
+
+def test_coupon_errors_are_clean_json(monkeypatch):
+    def fail(self, include_cashback=False, *, fresh=False):
+        raise KrogerAPIError("No coupons found")
+
+    monkeypatch.setattr(KrogerAPI, "fetch_coupons", fail)
+    for command in ("offers", "clip-coupons"):
+        result = invoke("--json", command)
+        assert result.exit_code == 1
+        assert json.loads(result.stdout) == {"ok": False, "error": "No coupons found"}
+
+
+def test_bad_diet_file_is_clean_error(fake_coupons, tmp_path):
+    result = invoke("--json", "offers", "--diet-file", str(tmp_path / "missing.toml"))
+    assert result.exit_code == 1 and "Diet file not found" in json.loads(result.stdout)["error"]
+    assert invoke("offers", "--diet", "keto").exit_code == 2
+    assert invoke("clip-coupons", "--limit", "0").exit_code == 2

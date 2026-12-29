@@ -82,6 +82,15 @@ class JsonCache:
             entries[self._key(key)] = {"expire": self.clock() + ttl, "data": value}
             self._write(entries)
 
+    def delete(self, key: tuple) -> bool:
+        """Drop one entry; return whether it existed."""
+        with self._locked():
+            entries = self._load()
+            existed = entries.pop(self._key(key), None) is not None
+            if existed:
+                self._write(entries)
+        return existed
+
     def clear(self, domain: str | None = None) -> int:
         """Drop every entry (or only those for ``domain``); return how many."""
         with self._locked():
