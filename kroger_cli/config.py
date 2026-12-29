@@ -51,6 +51,14 @@ def config_file() -> Path:
     return config_dir() / "config.ini"
 
 
+def diet_config_file() -> Path:
+    """Optional dietary-filter settings (``KROGER_DIET_FILE`` overrides the location)."""
+    override = os.environ.get("KROGER_DIET_FILE")
+    if override:
+        return Path(override).expanduser()
+    return config_dir() / "diet.toml"
+
+
 def browser_profile_dir() -> Path:
     return data_dir() / "browser-profile"
 
