@@ -1,6 +1,5 @@
 # Kroger CLI
 
-[![CI](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/deven367/kroger-cli/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/deven367/kroger-cli/blob/master/pyproject.toml)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
@@ -55,7 +54,7 @@ Override base directories with `KROGER_CONFIG_DIR`, `KROGER_DATA_DIR`, or `KROGE
 | Path | Permissions | Purpose |
 | --- | --- | --- |
 | `~/.config/kroger-cli/config.ini` | `0600` | Store domain, optional credentials, profile |
-| `~/.config/kroger-cli/diet.toml` | `0600` | Optional dietary profile and allow/deny overrides |
+| `~/.config/kroger-cli/diet.toml` | user-created | Optional dietary profile and allow/deny overrides |
 | `~/.local/share/kroger-cli/sessions/<domain>/` | `0700` / `0600` | `browser-profile/`, `storage_state.json`, `identity.json` |
 | `~/.local/share/kroger-cli/kroger.db` | `0600` | SQLite history (points snapshots, receipts, clips, surveys) |
 | `~/.cache/kroger-cli/cache.json` | `0600` | Response cache and last coupon catalog (`--no-cache` to bypass) |
@@ -113,7 +112,7 @@ Selection respects Kroger's reported clip cap (default `150`; `--cap` can only l
 
 The default profile is `lacto-vegetarian` (excludes meat, poultry, fish/seafood, meat/bone broth, gelatin, lard, savory egg dishes, shell eggs, and anchovy/fish/oyster sauces; allows dairy and sweet baked goods). Other profiles: `vegetarian`, `vegan`, `none` (`--diet`).
 
-Ambiguous dishes (soups, chili, ramen, fried rice, refried beans) and generic vegetarian brands without an explicit vegan or egg-free label are marked `review` and skipped unless `--include-review` is passed. Customize rules in `~/.config/kroger-cli/diet.toml` (or `KROGER_DIET_FILE` / `--diet-file`):
+Ambiguous dishes (soups, chili, ramen, fried rice, refried beans) are marked `review` and skipped unless `--include-review` is passed; under `lacto-vegetarian` and `vegan`, generic vegetarian brands without an explicit vegan or egg-free label are also marked `review` (they are allowed under `--diet vegetarian`). Customize rules in `~/.config/kroger-cli/diet.toml` (or `KROGER_DIET_FILE` / `--diet-file`):
 
 ```toml
 profile = "lacto-vegetarian"
